@@ -407,7 +407,7 @@ static int HandleTracks(Manager_t *ptrManager, const PlaybackCmd_t playbackSwitc
 				{
 					int i = 0;
 
-					sprintf( tmp_str, "{\"%c_%c\": [", argvBuff[0], argvBuff[1]);
+					snprintf( tmp_str, sizeof(tmp_str), "{\"%c_%c\": [", argvBuff[0], argvBuff[1]);
 					strbuffer_add( ptrManager->tracks_cache, tmp_str );
 
 					for (i = 0; TrackList[i].Id >= 0; ++i)
@@ -440,7 +440,7 @@ static int HandleTracks(Manager_t *ptrManager, const PlaybackCmd_t playbackSwitc
 				else
 				{
 					// not tracks
-					sprintf( tmp_str, "{\"%c_%c\": []}\n", argvBuff[0], argvBuff[1]);
+					snprintf( tmp_str, sizeof(tmp_str), "{\"%c_%c\": []}\n", argvBuff[0], argvBuff[1]);
 					strbuffer_add( ptrManager->tracks_cache, tmp_str );
 				}
         	}
@@ -841,7 +841,7 @@ int main(int argc, char* argv[])
     int commandRetVal = -1;
 
     /* inform client that we can handle additional commands */
-    E2iSendMsg("{\"EPLAYER3_EXTENDED\":{\"version\":%d}}\n", 186);
+    E2iSendMsg("{\"EPLAYER3_EXTENDED\":{\"version\":%d}}\n", 188);
 
     PlayFiles_t playbackFiles;
     memset(&playbackFiles, 0x00, sizeof(playbackFiles));
@@ -1005,7 +1005,6 @@ int main(int argc, char* argv[])
 			    	pthread_cancel(itid);
 			    	exit(11);
 				}
-				break;
 
 				default:
 					break;
@@ -1044,7 +1043,7 @@ int main(int argc, char* argv[])
             if (audioTrackIdx >= 0)
             {
                 static char cmd[128] = ""; // static to not allocate on stack
-                sprintf(cmd, "ai%d\n", audioTrackIdx);
+                snprintf(cmd, sizeof(cmd), "ai%d\n", audioTrackIdx);
                 commandRetVal = HandleTracks(g_player->manager->audio, PLAYBACK_SWITCH_AUDIO, cmd);
             }
             HandleTracks(g_player->manager->audio, (PlaybackCmd_t)-1, "ac");
@@ -1054,7 +1053,7 @@ int main(int argc, char* argv[])
             if (subtitleTrackIdx >= 0)
             {
                 static char cmd[128] = ""; // static to not allocate on stack
-                sprintf(cmd, "si%d\n", subtitleTrackIdx);
+                snprintf(cmd, sizeof(cmd), "si%d\n", subtitleTrackIdx);
                 commandRetVal = HandleTracks(g_player->manager->subtitle, PLAYBACK_SWITCH_SUBTITLE, cmd);
             }
             HandleTracks(g_player->manager->subtitle, (PlaybackCmd_t)-1, "sc");

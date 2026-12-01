@@ -1302,7 +1302,12 @@ void eServiceApp::setCutList(SWIG_PYOBJECT(ePyObject) list)
 		}
 		PyObject *ppts = PyTuple_GET_ITEM(tuple, 0);
 		PyObject *ptype = PyTuple_GET_ITEM(tuple, 1);
-		if (!(PyLong_Check(ppts) && PyLong_Check(ptype)))
+		// PyLong_Check allein reicht nicht: Python-2-Code (z.B. EnhancedMovieCenter) baut
+		// Cutlist-Tupel oft aus kleinen int-Literalen (etwa CUT_TYPE_MARK = 2) statt long,
+		// PyLong_Check liefert dafuer False. Da m_cue_entries oben schon bedingungslos
+		// geleert wurde, fuehrte das bisher dazu, dass JEDER Eintrag verworfen wurde und
+		// die gesamte Cutlist (alle Sprungmarken) beim naechsten saveCuesheet() verschwand.
+		if (!((PyLong_Check(ppts) || PyInt_Check(ppts)) && (PyLong_Check(ptype) || PyInt_Check(ptype))))
 		{
 			eDebug("[eServiceApp] setCutList: cutlist entries need to be (pts, type)-tuples");
 			continue;

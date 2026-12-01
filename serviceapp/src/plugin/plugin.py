@@ -170,6 +170,7 @@ if (os.path.isfile(eEnv.resolve("$libdir/gstreamer-1.0/libgstdvbvideosinkexp.so"
 player_choices = ["gstplayer", "exteplayer3"]
 GSTPLAYER_VERSION = None
 EXTEPLAYER3_VERSION = None
+EXTEPLAYER3_VERSION_LABEL = None
 
 config.plugins.serviceapp                               = ConfigSubsection()
 config_serviceapp                                       = config.plugins.serviceapp
@@ -404,7 +405,7 @@ class ServiceAppSettings(ConfigListScreen, Screen):
         serviceapp_cfg = config_serviceapp.options[service_type]
         subtitle_cfg = config_serviceapp.options[subtitle_config_key(service_type)].autoturnon_subtitles
         if player_type == "exteplayer3":
-            exteplayer3_version_label = "%s+vti001" % EXTEPLAYER3_VERSION if EXTEPLAYER3_VERSION else "not installed"
+            exteplayer3_version_label = EXTEPLAYER3_VERSION_LABEL if EXTEPLAYER3_VERSION else "not installed"
             config_list.append(getConfigListEntry("  " + _("ExtEplayer3"),
                 ConfigSelection([exteplayer3_version_label], exteplayer3_version_label)))
             if EXTEPLAYER3_VERSION:
@@ -548,8 +549,9 @@ class ServiceAppDetectPlayers(Screen):
             print "[ServiceApp] found gstplayer - %d version" % GSTPLAYER_VERSION
 
     def detect_exteplayer3(self, data, retval, extra_args):
-        global EXTEPLAYER3_VERSION
+        global EXTEPLAYER3_VERSION, EXTEPLAYER3_VERSION_LABEL
         EXTEPLAYER3_VERSION = None
+        EXTEPLAYER3_VERSION_LABEL = None
         jsondata = self._get_first_json_data_from_string(data)
         if jsondata is None:
             print "[ServiceApp] cannot detect exteplayer3 version(1)!"
@@ -560,6 +562,26 @@ class ServiceAppDetectPlayers(Screen):
             print "[ServiceApp] cannot detect exteplayer3 version(2)!"
         else:
             print "[ServiceApp] found exteplayer3 - %d version" % EXTEPLAYER3_VERSION
+            # Die tatsaechlich von opkg installierte Paketversion anzeigen (z.B.
+            # "188+vti001"), statt den eigenen Suffix blind an die vom Binary
+            # gemeldete Zahl zu haengen - sonst wuerde ein fremdes/anderes
+            # exteplayer3 faelschlich als eigenes VTi-Paket angezeigt.
+            EXTEPLAYER3_VERSION_LABEL = str(EXTEPLAYER3_VERSION)
+            try:
+                with open("/var/lib/opkg/status", "r") as f:
+                    in_package = False
+                    for line in f:
+                        line = line.rstrip("\n")
+                        if line.startswith("Package: "):
+                            in_package = (line[len("Package: "):] == "exteplayer3")
+                        elif in_package and line.startswith("Version: "):
+                            ver = line[len("Version: "):].strip()
+                            if ":" in ver:
+                                ver = ver.split(":", 1)[1]
+                            EXTEPLAYER3_VERSION_LABEL = ver
+                            break
+            except (IOError, OSError):
+                pass
 
 
 def main(session, **kwargs):

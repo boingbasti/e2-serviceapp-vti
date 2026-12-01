@@ -137,6 +137,7 @@ static int32_t container_ffmpeg_seek(Context_t *context, int64_t sec, uint8_t ab
 static int32_t container_ffmpeg_get_length(Context_t *context, int64_t *length);
 static int64_t calcPts(AVStream *stream, int64_t pts);
 static int64_t doCalcPts(const AVRational time_base, int64_t pts);
+static int unprobed_stream_ended(AVStream *stream);
 void LinuxDvbBuffSetStamp(void *stamp);
 
 /* Progressive playback means that we play local file
@@ -2551,6 +2552,26 @@ static void FFMPEGThread(Context_t *context)
              * Uebergaenge liefen deswegen minutenlang in einer PTS-Schleife). */
             AVStream *pktStream = avContextTab[cAVIdx]->streams[packet.stream_index];
 
+            /* Nur fuer DASH: bei HLS haelt eigener Code in
+             * container_ffmpeg_update_tracks() eine noch nicht klassifizierte
+             * "user private" PID absichtlich dauerhaft offen (SSAI-Werbe-
+             * Segment-Marker, siehe Kommentar dort) - unprobed_stream_ended()
+             * wuerde genau die nach dem ersten Paket wieder verwerfen und
+             * damit die eigene SSAI-Werbeuebergangs-Logik aushebeln (live
+             * reproduziert: Bild/Ton direkt nach dem ersten Werbeblock
+             * asynchron). */
+            if (!isWaitingForFinish && avContextTab[cAVIdx]->iformat &&
+                !strcmp(avContextTab[cAVIdx]->iformat->name, "dash") &&
+                unprobed_stream_ended(pktStream))
+            {
+                /* Stream war fuers Probing offen, FFmpeg hat trotzdem keinen
+                 * Codec gefunden - ab jetzt verwerfen, siehe
+                 * unprobed_stream_ended() oben. */
+                wrapped_packet_unref(&packet);
+                releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                continue;
+            }
+
             /* Diagnose (siehe g_videoPacketsSeenFromDemuxer oben): direkt am
              * AVPacket-Typ gemessen, bevor irgendeine Id-/Routing-Entscheidung
              * greift -- zaehlt also auch Videopakete, die der spaetere
@@ -3059,6 +3080,7 @@ static void FFMPEGThread(Context_t *context)
                 }
 
                 pcmPrivateData_t pcmExtradata;
+                memset(&pcmExtradata, 0, sizeof(pcmExtradata));
 #if HAVE_CH_LAYOUT
                 pcmExtradata.channels              = get_codecpar(audioTrack->stream)->ch_layout.nb_channels;
 #else
@@ -3951,19 +3973,36 @@ int32_t container_ffmpeg_init_av_context(Context_t *context, char *filename, uin
         {
             char *baseUri = strdup(filename);
             char *token  = NULL;
-            
+            char *tokenPos = NULL;
+
             // check if uri have additional params
-            if ((token = strtok(baseUri, " ")) != NULL )
+            if ((token = strtok_r(baseUri, " ", &tokenPos)) != NULL )
             {
-                char *conn = malloc(strlen(filename));
-                char *swfUrl = malloc(strlen(filename));
-                char *swfVfy = malloc(strlen(filename));
+                /* every value comes from the uri behind its first space: the
+                 * whole uri with its terminating NUL holds each of them, and
+                 * all conn values with the spaces between them */
+                size_t paramSize = strlen(filename) + 1;
+                char *conn = malloc(paramSize);
+                char *swfUrl = malloc(paramSize);
+                char *swfVfy = malloc(paramSize);
                 char *poseq, *key, *value;
+                if (!conn || !swfUrl || !swfVfy)
+                {
+                    ffmpeg_err("cannot allocate the rtmp parameters\n");
+                    free(conn);
+                    free(swfUrl);
+                    free(swfVfy);
+                    free(baseUri);
+                    av_dict_free(&avio_opts);
+                    avformat_free_context(avContextTab[AVIdx]);
+                    avContextTab[AVIdx] = NULL;
+                    return cERR_CONTAINER_FFMPEG_NOMEM;
+                }
                 conn[0] = '\0';
                 swfUrl[0] = '\0';
                 swfVfy[0] = '\0';
                 token = NULL;
-                while((token = strtok(token, " ")) != NULL)
+                while((token = strtok_r(token, " ", &tokenPos)) != NULL)
                 {
                     if ((poseq = strchr(token, '=')) != NULL)
                     {
@@ -4081,7 +4120,7 @@ int32_t container_ffmpeg_init_av_context(Context_t *context, char *filename, uin
     {
     	char num[16];
 
-    	sprintf( num, "%u000", context->playback->httpTimeout );
+    	snprintf( num, sizeof(num), "%u000", context->playback->httpTimeout );
         av_dict_set(&avio_opts, "timeout", num, 0); // default is 10s
         /* "timeout" (oben) wirkt nur auf die initial per avformat_open_input()
          * geoeffnete Verbindung -- ffio_copy_url_options() (aviobuf.c) kopiert
@@ -4456,6 +4495,130 @@ static int str_contains_case_insensitive(const char *haystack, const char *needl
         }
     }
     return 0;
+}
+
+/* Ein Stream, dessen Codec noch nicht bekannt ist (codec_id NONE, siehe
+ * Kommentar zum SSAI-"user private" stream_type weiter unten in
+ * container_ffmpeg_update_tracks()), bleibt dort absichtlich offen, damit
+ * FFmpegs eigene Auto-Erkennung ueberhaupt laufen kann. FFmpeg liefert
+ * waehrend des Probings kein Paket dieses Streams; kommt trotzdem eines mit
+ * weiterhin codec_id NONE an, hat das Probing nichts gefunden, der Stream
+ * wird jetzt verworfen (Rueckgabe 1, Paket ist zu verwerfen), damit er ab
+ * hier keine weiteren Lesekosten mehr verursacht.
+ * Uebernommen aus skyjet18/exteplayer3 61b8720 (dort als Ergaenzung zum
+ * eigenen, bereits vorhandenen Offenhalten uebernommen). */
+static int unprobed_stream_ended(AVStream *stream)
+{
+    enum AVMediaType type = get_codecpar(stream)->codec_type;
+    if (stream->discard == AVDISCARD_ALL ||
+        get_codecpar(stream)->codec_id != AV_CODEC_ID_NONE ||
+        type == AVMEDIA_TYPE_AUDIO || type == AVMEDIA_TYPE_VIDEO ||
+        type == AVMEDIA_TYPE_SUBTITLE)
+        return 0;
+    stream->discard = AVDISCARD_ALL;
+    ffmpeg_printf(10, "stream %d: codec not found by probing, discarded\n", stream->index);
+    return 1;
+}
+
+/* Bandbreite einer DASH-Audio-Repraesentation aus dem Manifest, sonst die
+ * Bitrate der Codec-Parameter, 0 falls unbekannt. */
+static int64_t dash_audio_bandwidth(AVStream *stream)
+{
+    AVDictionaryEntry *bw_entry = av_dict_get(stream->metadata, "variant_bitrate", NULL, 0);
+    int64_t rate = bw_entry ? strtoll(bw_entry->value, NULL, 10) : 0;
+    if (rate <= 0 && get_codecpar(stream)->bit_rate > 0)
+        rate = get_codecpar(stream)->bit_rate;
+    return rate;
+}
+
+/* > 0 wenn Audio-Track a der bessere Start-Track ist, < 0 wenn b, 0 bei
+ * Gleichstand: zuerst Disposition (kein Hoer-/Sehbehinderten-Track, dann
+ * default), dann ob der Track vom Hardware-Decoder der Box genommen wird
+ * statt per Software decodiert (ein eigenes Transcoding-Feature gibt es
+ * nicht, daher nur inject_as_pcm statt zusaetzlich transcode wie upstream),
+ * dann Kanalzahl, dann Bandbreite. g_hls_quality_mode == 1 (niedrigste
+ * Qualitaet) bevorzugt weniger Kanaele und weniger Bandbreite.
+ * Der Hardware-Decoder-Vorrang kommt bewusst vor der Kanalzahl: Auf Vu+-
+ * Boxen kommt der PCM-Software-Decoder-Pfad ueber HDMI nur als PCM 2.0 raus,
+ * ein per Software decodierter 5.1-Track bringt also keinen Mehrkanalton,
+ * nur CPU-Last. Uebernommen aus skyjet18/exteplayer3 c9fa463 (Idee von
+ * neutrino-images/ni-libstb-hal ce94a37). */
+static int dash_audio_compare(const Track_t *a, const Track_t *b)
+{
+    AVStream *sa = (AVStream *)a->stream, *sb = (AVStream *)b->stream;
+    int da = !(sa->disposition & (AV_DISPOSITION_HEARING_IMPAIRED | AV_DISPOSITION_VISUAL_IMPAIRED)) +
+             !!(sa->disposition & AV_DISPOSITION_DEFAULT);
+    int db = !(sb->disposition & (AV_DISPOSITION_HEARING_IMPAIRED | AV_DISPOSITION_VISUAL_IMPAIRED)) +
+             !!(sb->disposition & AV_DISPOSITION_DEFAULT);
+    int ha = !a->inject_as_pcm;
+    int hb = !b->inject_as_pcm;
+#if HAVE_CH_LAYOUT
+    int channelsA = get_codecpar(sa)->ch_layout.nb_channels;
+    int channelsB = get_codecpar(sb)->ch_layout.nb_channels;
+#else
+    int channelsA = get_codecpar(sa)->channels;
+    int channelsB = get_codecpar(sb)->channels;
+#endif
+    int64_t ba = dash_audio_bandwidth(sa), bb = dash_audio_bandwidth(sb);
+    int lowest = g_hls_quality_mode == 1;
+
+    if (da != db)
+        return da > db ? 1 : -1;
+    if (ha != hb)
+        return ha ? 1 : -1;
+    if (channelsA > 0 && channelsB > 0 && channelsA != channelsB)
+        return (channelsA > channelsB) != lowest ? 1 : -1;
+    if (ba != bb)
+        return (ba > bb) != lowest ? 1 : -1;
+    return 0;
+}
+
+/* MPEG-DASH exportiert jede Audio-Repraesentation als eigenen Track, in
+ * Manifest-Reihenfolge. Ohne explizit angeforderten Track startete bisher
+ * immer die erste Repraesentation, auch wenn das Manifest danach eine
+ * 5.1- oder hoeherbitratige Repraesentation derselben Sprache anbietet
+ * (z.B. Stereo-AAC zuerst, 5.1-AC-3/E-AC-3 danach). Waehlt jetzt per
+ * dash_audio_compare() die beste Repraesentation der Sprache des zuerst
+ * gefundenen Tracks. Die Sprachgruppierung laeuft bewusst ueber das rohe
+ * "language"-Metadatum des Streams, NICHT ueber Track_t.Name: bei mehreren
+ * Tracks derselben Sprache haengt eigener Code dort ein
+ * Unterscheidungssuffix an (" [1]", " [2]", siehe weiter unten in
+ * container_ffmpeg_update_tracks()), das jeden Track zu einem Unikat machen
+ * und die Gruppierung leerlaufen lassen wuerde. */
+static int32_t select_dash_audio(Track_t *tracks, int32_t count, int32_t first)
+{
+    AVFormatContext *av;
+    AVDictionaryEntry *rep, *langEntry;
+    const char *lang;
+    int32_t best = first, i;
+
+    if (first < 0 || first >= count || !tracks[first].stream ||
+        tracks[first].AVIdx < 0 || tracks[first].AVIdx >= IPTV_AV_CONTEXT_MAX_NUM)
+        return first;
+    av = avContextTab[tracks[first].AVIdx];
+    if (!av || !av->iformat || strcmp(av->iformat->name, "dash") || g_sel_program_id > 0)
+        return first;
+    rep = av_dict_get(g_avio_opts, "audio_rep_index", NULL, 0);
+    if (rep && atoi(rep->value) >= 0)
+        return first;
+    langEntry = av_dict_get(((AVStream *)tracks[first].stream)->metadata, "language", NULL, 0);
+    lang = langEntry ? langEntry->value : "";
+    for (i = first + 1; i < count; i++)
+    {
+        AVDictionaryEntry *iLangEntry;
+        if (tracks[i].pending || tracks[i].Id < 0 || !tracks[i].stream ||
+            tracks[i].AVIdx != tracks[first].AVIdx)
+            continue;
+        iLangEntry = av_dict_get(((AVStream *)tracks[i].stream)->metadata, "language", NULL, 0);
+        if (strcasecmp(iLangEntry ? iLangEntry->value : "", lang))
+            continue;
+        if (dash_audio_compare(&tracks[i], &tracks[best]) > 0)
+            best = i;
+    }
+    if (best != first)
+        ffmpeg_printf(1, "DASH: audio track %d instead of the first %d (better representation of the same language)\n",
+                      tracks[best].Id, tracks[first].Id);
+    return best;
 }
 
 int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32_t initial)
@@ -5395,7 +5558,12 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
                     break;
                 }
             }
-            
+
+            if (!currAudioTrack)
+            {
+                selTrackIdx = select_dash_audio(Tracks, TrackCount, selTrackIdx);
+            }
+
             if (selTrackIdx > -1)
             {
                 ((AVStream*)Tracks[selTrackIdx].stream)->discard = AVDISCARD_DEFAULT;
