@@ -46,7 +46,7 @@ static void mpeg4p2_write(Context_t *ctx, Mpeg4P2Context *mpeg4p2_ctx, Track_t *
     avOut.height     = track->height;
     avOut.type       = "video";
 
-    if (Write(ctx->output->video->Write, ctx, &avOut, avOut.pts) < 0) {
+    if (Write(ctx->output->video->Write, ctx, &avOut, avOut.pts, PlaybackStampGet(ctx)) < 0) {
         ffmpeg_err("writing data to video device failed\n");
     }
 }

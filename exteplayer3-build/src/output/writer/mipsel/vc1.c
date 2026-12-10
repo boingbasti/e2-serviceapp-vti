@@ -137,9 +137,10 @@ static int writeData(void* _call)
         }
     }
 
+    /* Kein Frame-Startcode vor einem eigenen Startcode (Sequence Header / Entry Point) */
     uint8_t needFrameStartCode = 0;
     if( sizeof(Vc1FrameStartCode) >= call->len
-        || memcmp(call->data, Vc1FrameStartCode, sizeof(Vc1FrameStartCode)) != 0 )
+        || memcmp(call->data, Vc1FrameStartCode, 3) != 0 )
     {
         needFrameStartCode = 1;
         PacketLength += sizeof(Vc1FrameStartCode);

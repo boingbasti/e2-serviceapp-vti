@@ -51,30 +51,49 @@
 #include "misc.h"
 #include "pes.h"
 #include "writer.h"
+#include "avcc.h"
 
 /* ***************************** */
-/* Makros/Constants              */
+/* Macros/Constants              */
 /* ***************************** */
-#define IOVEC_SIZE                                      128
+#define IOVEC_SIZE 1024
 
 /* ***************************** */
 /* Types                         */
 /* ***************************** */
 
 /* ***************************** */
-/* Varaibles                     */
+/* Variables                     */
 /* ***************************** */
 static unsigned char           Head[] = {0, 0, 0, 1};
 static int                     initialHeader = 1;
 static unsigned int            NalLengthBytes = 1;
-static unsigned char           *CodecData     = NULL;
+static unsigned char           *CodecData     = NULL; 
 static unsigned int            CodecDataLen   = 0;
 static int                     resetPending = 0;
+/* the extradata the parameter sets were last taken from */
 static uint8_t                 *last_private_data;
 static unsigned int            last_private_size;
 /* ***************************** */
 /* Prototypes                    */
 /* ***************************** */
+
+/* EP3_HISI_H265_TS=1, on a HiSilicon receiver only: the Annex B data right
+ * after the PES header, without the zero byte in front, and the DTS in the
+ * PES header, as the H.264 writer does. The DVB layer of a HiSilicon
+ * Hi3798MV200 (Amiko Viper 4K V20) rejected every HEVC packet from a TS
+ * source with the zero byte ("pes start byte = 0 0 0" in the kernel log, no
+ * picture). Off by default: the layout of the other receivers stays. */
+static int HisiAnnexBLayout(void)
+{
+    static int layout = -1;
+    if (layout < 0)
+    {
+        const char *env = getenv("EP3_HISI_H265_TS");
+        layout = env && env[0] == '1' && env[1] == '\0' && STB_HISILICON == GetSTBType();
+    }
+    return layout;
+}
 
 /* ***************************** */
 /* MISC Functions                */
@@ -88,6 +107,7 @@ static int32_t PreparCodecData(unsigned char *data, unsigned int cd_len, unsigne
     if (data)
     {
         unsigned char tmp[4096];
+        AnnexBSets_t sets = {.buf = tmp, .size = sizeof(tmp)};
         unsigned int tmp_len = 0;
 
         h265_printf(10, "H265 have codec data..!\n");
@@ -119,9 +139,11 @@ static int32_t PreparCodecData(unsigned char *data, unsigned int cd_len, unsigne
                     pos += 3;
                     for (j = 0; j < nal_count; j++)
                     {
+                        /* a cut array: the arrays after it cannot be found */
                         if (pos + 2 > cd_len)
                         {
                             h265_printf(10, "Buffer underrun in extra nal header (%d >= %u)\n", pos + 2, cd_len);
+                            pos = cd_len;
                             break;
                         }
                         int nal_size = data[pos] << 8 | data[pos + 1];
@@ -129,24 +151,24 @@ static int32_t PreparCodecData(unsigned char *data, unsigned int cd_len, unsigne
                         if (pos + nal_size > cd_len)
                         {
                             h265_printf(10, "Buffer underrun in extra nal (%d >= %u)\n", pos + 2 + nal_size, cd_len);
+                            pos = cd_len;
                             break;
                         }
-                        if ((nal_type == 0x20 || nal_type == 0x21 || nal_type == 0x22) && ((tmp_len + 4 + nal_size) < sizeof(tmp) )) // use only VPS, SPS, PPS nals
+                        /* use only VPS, SPS, PPS nals, each once and without
+                         * trailing zeros, see AnnexBSetsAppend() */
+                        if ((nal_type == 0x20 || nal_type == 0x21 || nal_type == 0x22) &&
+                            AnnexBSetsAppend(&sets, data + pos, nal_size) < 0)
                         {
-                            memcpy(tmp+tmp_len, "\x00\x00\x00\x01", 4);
-                            tmp_len += 4;
-                            memcpy(tmp + tmp_len, data + pos, nal_size);
-                            tmp_len += nal_size;
-                        }
-                        else if ((tmp_len + 4 + nal_size) >= sizeof(tmp))
-                        {
-                            h264_err("Ignoring nal as tmp buffer is too small tmp_len + nal = %d\n", tmp_len + 4 + nal_size);
+                            h264_err("Ignoring nal as tmp buffer is too small tmp_len + nal = %u\n", sets.len + 4 + nal_size);
                         }
                         pos += nal_size;
                     }
                 }
-                
-                CodecData = malloc(tmp_len);
+                tmp_len = sets.len;
+
+                /* no VPS, SPS or PPS (they come in-band): empty codec data,
+                 * not a malloc(0) that may give NULL and drop the frame */
+                CodecData = malloc(tmp_len ? tmp_len : 1);
                 if (!CodecData)
                 {
                     h264_err("allocating codec data failed\n");
@@ -163,6 +185,31 @@ static int32_t PreparCodecData(unsigned char *data, unsigned int cd_len, unsigne
     }
     
     return ret;
+}
+
+/* An Annex B start code at the start of the data: 00 00 01 or 00 00 00 01. */
+static int HasStartCode(const uint8_t *data, unsigned int size)
+{
+    return (size > 2 && !data[0] && !data[1] && data[2] == 1) ||
+           (size > 3 && !data[0] && !data[1] && !data[2] && data[3] == 1);
+}
+
+/* A VPS, SPS or PPS behind one of the start codes of an Annex B packet. */
+static int HasParameterSets(const uint8_t *data, unsigned int size)
+{
+    unsigned int i;
+    for (i = 0; i + 3 < size; i++)
+    {
+        if (!data[i] && !data[i + 1] && data[i + 2] == 1)
+        {
+            int type = (data[i + 3] >> 1) & 0x3f;
+            if (type == 32 || type == 33 || type == 34)
+            {
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 /* reset() wird vom Command-Thread aufgerufen, waehrend der Demuxer-Thread
@@ -184,6 +231,7 @@ static int writeData(void* _call)
     unsigned int            TimeScale;
     int                     len = 0;
     int ic = 0;
+    int ts;
     struct iovec iov[IOVEC_SIZE];
     h265_printf(20, "\n");
 
@@ -197,9 +245,9 @@ static int writeData(void* _call)
     TimeScale = call->FrameScale;
     VideoPts  = call->Pts;
     
-    h265_printf(20, "VideoPts %lld - %d %d\n", call->Pts, TimeDelta, TimeScale);
+    h265_printf(20, "VideoPts %llu - %u %u\n", call->Pts, TimeDelta, TimeScale);
 
-    if ((call->data == NULL) || (call->len <= 0))
+    if ((call->data == NULL) || (call->len == 0))
     {
         h264_err("NULL Data. ignoring...\n");
         return 0;
@@ -240,7 +288,7 @@ static int writeData(void* _call)
         last_private_size = call->private_size;
         initialHeader = 1;
     }
-
+    
     h265_printf(10, "H265 private_size: %u\n", call->private_size);
     h265_printf(10, "H265 private_data: %X %X %X %X %X %X\n",
         call->private_size > 0 ? call->private_data[0] : 0,
@@ -259,36 +307,43 @@ static int writeData(void* _call)
         call->len > 4 ? call->data[4] : 0,
         call->len > 5 ? call->data[5] : 0 );
 
-    if( (call->InfoFlags & 0x1) &&
-        (
-            (call->private_size == 0) ||
-            (call->private_size > 2 && call->private_data[0] == 0x00 && call->private_data[0] == 0x00 && call->private_data[2] == 0x01)
-        )
-    )   // TS Container
+    /* Annex B: from a TS container (InfoFlags), with Annex B extradata, or
+     * without any extradata and a start code at the start of the packet
+     * (raw .hevc, RTSP, AVI and other containers without the TS flag). */
+    ts = (call->InfoFlags & 0x1) &&
+         (call->private_size == 0 || HasStartCode(call->private_data, call->private_size));
+    if (ts || HasStartCode(call->private_data, call->private_size) ||
+        (call->private_size == 0 && CodecData == NULL && HasStartCode(call->data, call->len)))
     {
         h265_printf(10, "H265 simple inject method!\n");
-        uint32_t PacketLength = 0;
         uint32_t FakeStartCode = (call->Version << 8) | PES_VERSION_FAKE_START_CODE;
-        
+        const int hisi = HisiAnnexBLayout();
+
         iov[ic++].iov_base = PesHeader;
-        initialHeader = 0;
-        if (initialHeader) 
+
+        if (!hisi)
         {
-            initialHeader = 0;
-            iov[ic].iov_base  = call->private_data;
-            iov[ic++].iov_len = call->private_size;
-            PacketLength     += call->private_size;
+            iov[ic].iov_base = "";
+            iov[ic++].iov_len = 1;
         }
 
-        iov[ic].iov_base = "";
-        iov[ic++].iov_len = 1;
-        
+        /* Outside TS the parameter sets can be in the extradata only (the
+         * sprop sets of RTSP): send them once, unless the packet has its own. */
+        if (!ts && initialHeader && call->private_size &&
+            !HasParameterSets(call->data, call->len))
+        {
+            iov[ic].iov_base  = call->private_data;
+            iov[ic++].iov_len = call->private_size;
+        }
+        initialHeader = 0;
+
         iov[ic].iov_base  = call->data;
         iov[ic++].iov_len = call->len;
-        PacketLength     += call->len;
         
-        iov[0].iov_len = InsertPesHeader(PesHeader, -1, MPEG_VIDEO_PES_START_CODE, VideoPts, FakeStartCode);
-        
+        iov[0].iov_len = hisi
+            ? InsertPesHeaderWithDts(PesHeader, -1, MPEG_VIDEO_PES_START_CODE, VideoPts, call->Dts, FakeStartCode)
+            : InsertPesHeader(PesHeader, -1, MPEG_VIDEO_PES_START_CODE, VideoPts, FakeStartCode);
+
         return call->WriteV(call->fd, iov, ic);
     }
 
@@ -312,9 +367,12 @@ static int writeData(void* _call)
         
         if (CodecData != NULL)
         {
-            iov[ic].iov_base  = CodecData;
-            iov[ic++].iov_len = CodecDataLen;
-            PacketLength     += CodecDataLen;
+            if (CodecDataLen)
+            {
+                iov[ic].iov_base  = CodecData;
+                iov[ic++].iov_len = CodecDataLen;
+                PacketLength     += CodecDataLen;
+            }
             initialHeader = 0;
         }
     }
@@ -324,11 +382,11 @@ static int writeData(void* _call)
         uint32_t pos = 0;
         do
         {
-            if (ic >= IOVEC_SIZE)
+            if (ic + 2 > IOVEC_SIZE)
             {
+                /* the whole access unit or nothing, as in the H.264 writer */
                 h264_err(">> Drop data due to ic overflow\n");
-//                exit(-1);
-                break;
+                return -1;
             }
             
             uint32_t pack_len = 0;
@@ -343,7 +401,7 @@ static int writeData(void* _call)
                 pack_len <<= 8;
                 pack_len += call->data[pos];
             }
-
+            
             if ( pack_len > call->len - pos )
             {
                 pack_len = call->len - pos;
@@ -361,14 +419,14 @@ static int writeData(void* _call)
             
         } while ((pos + NalLengthBytes) < call->len);
         
-        h265_printf (10, "<<<< PacketLength [%d]\n", PacketLength);
+        h265_printf (10, "<<<< PacketLength [%u]\n", PacketLength);
         iov[0].iov_len = InsertPesHeader(PesHeader, -1, MPEG_VIDEO_PES_START_CODE, VideoPts, 0);
         
         len = call->WriteV(call->fd, iov, ic);
         PacketLength += iov[0].iov_len;
         if (PacketLength != len)
         {
-            h264_err("<<<< not all data have been written [%d/%d]\n", len, PacketLength);
+            h264_err("<<<< not all data have been written [%d/%u]\n", len, PacketLength);
         }
     }
 
@@ -378,8 +436,6 @@ static int writeData(void* _call)
 
 static int writeReverseData(void* _call)
 {
-    WriterAVCallData_t* call = (WriterAVCallData_t*) _call;
-    
     return 0;
 }
 /* ***************************** */

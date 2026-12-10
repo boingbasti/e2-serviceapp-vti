@@ -410,6 +410,14 @@ int PlayerBackend::audioGetTrackInfo(audioStream& trackInfo, int trackNum)
 	return -1;
 }
 
+int PlayerBackend::audioGetCurrentTrackInfo(audioStream& trackInfo)
+{
+	if (pCurrentAudio == NULL)
+		return -1;
+	trackInfo = *pCurrentAudio;
+	return 0;
+}
+
 int PlayerBackend::subtitleGetNumberOfTracks(int timeout)
 {
 	pPlayer->sendUpdateSubtitleTracksList();
@@ -523,18 +531,40 @@ void PlayerBackend::recvAudioTracksList(int status, std::vector<audioStream>& st
 }
 
 void PlayerBackend::recvAudioTrackCurrent(int status, audioStream& stream)
-{ 
+{
 	eDebug("PlayerBackend::recvAudioTrackCurrent - status = %d", status);
 	if(!status)
 	{
+		/* a_added (spaet einsetzender HLS-Ton, skyjet18 2736be2) oder
+		 * automatisches a_c-Update bei Live-Kanalwechsel / nachgelieferter
+		 * Kanalzahl (skyjet18 fa1e1ce + 61472a9): auch Aenderungen an
+		 * channels/description/source_codec derselben Spur melden, damit
+		 * Infobar, VAudioInfo und Plugins sofort neu zeichnen. */
+		bool changed = (pCurrentAudio == NULL) ||
+		               (pCurrentAudio->id != stream.id) ||
+		               (pCurrentAudio->channels != stream.channels) ||
+		               (pCurrentAudio->description != stream.description) ||
+		               (pCurrentAudio->source_codec != stream.source_codec);
 		if (pCurrentAudio != NULL)
 		{
 			delete pCurrentAudio;
 			pCurrentAudio = NULL;
 		}
 		pCurrentAudio = new audioStream(stream);
+		for (std::vector<audioStream>::iterator i(mAudioStreams.begin()); i != mAudioStreams.end(); ++i)
+		{
+			if (i->id == stream.id)
+			{
+				i->channels = stream.channels;
+				i->description = stream.description;
+				i->source_codec = stream.source_codec;
+				break;
+			}
+		}
+		if (changed)
+			if (gotPlayerMessage) gotPlayerMessage(PlayerMessage::audioTrackChanged);
 	}
-} 
+}
 
 void PlayerBackend::recvAudioTrackSelected(int status, int trackId)
 {

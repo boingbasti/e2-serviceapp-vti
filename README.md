@@ -41,6 +41,8 @@ Details zu Lizenzen und übernommenen/eigenen Anteilen je Komponente stehen in [
 - Neue Einstellung: korrekter Sendername statt Sendungstitel bei IPTV-Sendern (5001/5002) mit EPG-Daten, optional aktivierbar
 - Mehrere Stabilitätsfixes aus dem exteplayer3-Originalprojekt übernommen: Absturzschutz bei beschädigten H.264/H.265-Streams, Untertitel-Crash und -Speicherleck behoben, kein Zombie-Prozess mehr nach einem Enigma2-Absturz während der Wiedergabe
 - DASH startet bei mehreren Tonspuren derselben Sprache jetzt automatisch mit der besseren (z. B. 5.1 statt Stereo), statt immer die erste Repräsentation im Manifest zu nehmen
+- Videocodec und Audiokanäle über die Standard-Enigma2-Schnittstellen (`iServiceInformation`) abrufbar, für Drittanbieter-Plugins mit Mediainfo-Anzeige, inklusive echtem Quellcodec bei Software-Decode statt generischem „PCM"
+- Erkennung externer Forced-Untertiteldateien anhand des Dateinamens (z. B. `Film.de.forced.srt`), wie sie Plex, Kodi und Bazarr anlegen
 
 Vollständige Liste aller Fixes mit technischem Hintergrund: [CHANGELOG.md](CHANGELOG.md).
 

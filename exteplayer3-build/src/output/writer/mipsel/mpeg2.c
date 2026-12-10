@@ -112,7 +112,8 @@ static int writeData(void* _call)
     uint8_t *data = call->data;
     uint32_t data_len = call->len;
 
-    if (!private_data && !call->private_data && data_len > 3 && !memcmp(data, "\x00\x00\x01\xb3", 4))
+    /* Neuesten Sequence-Header pro Paket merken (z.B. Aufloesungswechsel in DVB) */
+    if (!call->private_data && data_len > 3 && !memcmp(data, "\x00\x00\x01\xb3", 4))
     {
         bool ok = true;
         uint32_t pos = 4;
@@ -146,7 +147,7 @@ static int writeData(void* _call)
                 {
                     pos += 1;
                     ++sheader_data_len;
-                    if (pos + 2 > data_len)
+                    if (pos + 3 > data_len) /* memcmp unten liest 3 Bytes */
                     {
                         ok = false;
                         break;
@@ -164,7 +165,7 @@ static int writeData(void* _call)
                 {
                     pos += 1;
                     ++sheader_data_len;
-                    if (pos + 2 > data_len)
+                    if (pos + 3 > data_len) /* memcmp unten liest 3 Bytes */
                     {
                         ok = false;
                         break;
@@ -199,8 +200,13 @@ static int writeData(void* _call)
             codec_data_size = call->private_size;
         }
 
-        while (pos <= data_len - 4)
+        while (data_len >= 4 && pos <= data_len - 4)
         {
+            if (!memcmp(&data[pos], "\x00\x00\x01\xb3", 4))
+            {
+                must_send_header = false;
+                break;
+            }
             if (memcmp(&data[pos], "\x00\x00\x01\xb8", 4)) /* find group start code */
             {
                 pos++;

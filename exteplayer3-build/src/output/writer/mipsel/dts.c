@@ -49,6 +49,7 @@
 #include "misc.h"
 #include "pes.h"
 #include "writer.h"
+#include "dts_frame.h"
 
 /* ***************************** */
 /* Makros/Constants              */
@@ -76,6 +77,23 @@
 static int32_t reset()
 {
     return 0;
+}
+
+/* Einzelne DTS-Core-Frames (z.B. 2013-Byte-DVD-Frames) auf 4-Byte-Vielfache
+ * auffuellen (skyjet18 7643264 + 39e178a): Broadcom-Treiber bleiben sonst
+ * stumm. EP3_DTS_PAD=0 / EP3_DTS_PAD=1 erzwingt Aus / Ein. */
+static int padCoreFrames(void)
+{
+    static int enabled = -1;
+    if (enabled < 0)
+    {
+        const char *env = getenv("EP3_DTS_PAD");
+        stb_type_t type = GetSTBType();
+        enabled = STB_DREAMBOX != type;
+        if (env && (env[0] == '0' || env[0] == '1') && env[1] == '\0')
+            enabled = env[0] == '1';
+    }
+    return enabled;
 }
 
 static int32_t writeData(void* _call)
@@ -133,6 +151,18 @@ static int32_t writeData(void* _call)
         Data[i+1] = Tmp;
     }
 #endif
+
+    if (padCoreFrames())
+    {
+        static uint8_t Padded[DTS_CORE_MAX_FRAME_SIZE];
+        size_t padded = dts_core_aligned_size(Data, Size);
+        if (padded)
+        {
+            dts_core_align(Padded, padded, Data, Size);
+            Data = Padded;
+            Size = padded;
+        }
+    }
 
     struct iovec iov[2];
     iov[0].iov_base = PesHeader;

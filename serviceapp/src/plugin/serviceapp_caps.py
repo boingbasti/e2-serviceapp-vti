@@ -18,3 +18,9 @@ HAS_BACKEND_NAME_INFO = True
 # eServiceMP3/Wiedergabemodul=Original antwortet nicht darauf, kein
 # resIsString), laeuft der Systemplayer statt serviceapp.
 INFO_KEY_BACKEND_NAME = 13
+HAS_MEDIA_CODEC_INFO = True
+# iServiceInformation.sVideoType/sTagVideoCodec/sTagAudioCodec/sTagChannelMode
+# sind ab dieser Version befuellt (vorher immer resNA/""). sIsMultichannel
+# ebenfalls. INFO_KEY_AUDIO_CHANNELS ist der sUser-Offset fuer die
+# Kanalanzahl als Zahl (analog zu INFO_KEY_BACKEND_NAME).
+INFO_KEY_AUDIO_CHANNELS = 14

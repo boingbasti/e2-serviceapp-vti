@@ -373,6 +373,17 @@ void eConsoleContainer::pollPipes()
     if (killstate == -1 && pid == -1)
         return; // not running
 
+    /* Selbst-AddRef fuer die Dauer dieses Aufrufs (gemeldeter Crash,
+     * SIGSEGV in readyWrite via pollPipes): readyRead()
+     * kann ueber stdoutAvail/stderrAvail/appClosed synchron eine komplette
+     * Stop-Kaskade bis zu eServiceApp::stop() ausloesen (z.B. wenn ein Stream
+     * sofort mit I/O-Fehler scheitert). Faellt dabei die letzte externe
+     * Referenz (ePtr<eConsoleContainer> console in PlayerApp), wuerde "this"
+     * mitten in dieser Funktion zerstoert -- der nachfolgende readyWrite()-
+     * Aufruf laeuft dann auf bereits freigegebenem Speicher. AddRef haelt das
+     * Objekt am Leben, bis dieser Aufruf vollstaendig durchgelaufen ist. */
+    AddRef();
+
     struct pollfd pfd[3];
     pfd[0].fd = fd[0];
     pfd[0].events = POLLIN | POLLPRI | POLLHUP;
@@ -393,4 +404,6 @@ void eConsoleContainer::pollPipes()
         if (pfd[2].revents) readyErrRead(pollToSockFlags(pfd[2].revents));
         if (pfd[1].revents && outbuf.size()) readyWrite(pollToSockFlags(pfd[1].revents));
     }
+
+    Release();
 }

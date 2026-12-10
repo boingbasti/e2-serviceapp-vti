@@ -77,6 +77,12 @@ bool isBufferedOutput = false;
  * Stop, Flush oder Clear an den Decoder geschrieben wurde: ab dann ist ein
  * VIDEO_GET_PTS von 0 keine echte Position mehr. */
 static volatile int videoPtsWritten;
+/* 1 nach erfolgreichem AUDIO_PLAY (LinuxDvbPlay()/LinuxDvbSwitch()), 0 nach
+ * AUDIO_STOP (LinuxDvbStop(), vor dem AUDIO_STOP in LinuxDvbSwitch()). Zeigt
+ * LinuxDvbClear() an, ob der Hardware-Decoder gerade laeuft und nach einem
+ * Rueckwaerts-Seek per AUDIO_STOP/AUDIO_SET_BYPASS_MODE/AUDIO_PLAY neu
+ * angestossen werden muss (siehe LinuxDvbClearRestartsDecoder()). */
+static int audioRunning = 0;
 
 pthread_mutex_t LinuxDVBmutex;
 
@@ -125,6 +131,110 @@ static int LinuxDvbMapBypassMode(int bypass, bool primary)
     };
 
     return bypass;
+}
+
+static int LinuxDvbReadProcLine(const char *path, char *buf, size_t size)
+{
+    FILE *f = fopen(path, "r");
+    size_t len;
+
+    if (!f)
+        return 0;
+    if (!fgets(buf, (int)size, f))
+    {
+        fclose(f);
+        buf[0] = '\0';
+        return 0;
+    }
+    fclose(f);
+    len = strlen(buf);
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' || buf[len - 1] == ' '))
+        buf[--len] = '\0';
+    return len > 0;
+}
+
+/* DTS-HD-Passthrough-Modus (0x10) fuer Boxen mit /proc/stb/audio/dtshd sowie
+ * VU+ Uno 4K SE, Ultimo 4K und Duo 4K SE (skyjet18 d02e37d + 4786e33).
+ * EP3_DTS_HD_MODE=1 / EP3_DTS_HD_MODE=0 erzwingt Ein / Aus. */
+static int LinuxDvbDtsHdModeUsable(void)
+{
+    static int usable = -1;
+    if (usable < 0)
+    {
+        const char *env = getenv("EP3_DTS_HD_MODE");
+        char model[32] = "";
+
+        if (env && (env[0] == '0' || env[0] == '1') && env[1] == '\0')
+            usable = env[0] == '1';
+        else if (STB_DREAMBOX == GetSTBType())
+            usable = 0;
+        else if (access("/proc/stb/audio/dtshd", F_OK) == 0)
+            usable = 1;
+        else
+            usable = STB_VUPLUS == GetSTBType() &&
+                     LinuxDvbReadProcLine("/proc/stb/info/vumodel", model, sizeof(model)) &&
+                     (!strcmp(model, "uno4kse") || !strcmp(model, "ultimo4k") ||
+                      !strcmp(model, "duo4kse"));
+    }
+    return usable;
+}
+
+/* SPDX-License-Identifier: MIT (dvb_dts_has_hd_extension aus oe-alliance-core
+ * 0004-dvbaudiosink-dts-driver-fixes.patch, uebernommen aus skyjet18 d02e37d) */
+static int LinuxDvbDtsHasHdExtension(const uint8_t *input, size_t size)
+{
+    static const uint8_t exss[4] = { 0x64, 0x58, 0x20, 0x25 };
+    size_t frame_size;
+
+    if (!input || size < 8)
+        return 0;
+    if (!memcmp(input, exss, 4))
+        return 1;
+    if (input[0] != 0x7f || input[1] != 0xfe || input[2] != 0x80 || input[3] != 0x01)
+        return 0;
+    frame_size = (((size_t)input[5] & 0x03) << 12 | (size_t)input[6] << 4 | input[7] >> 4) + 1;
+    return size >= frame_size + 4 && !memcmp(input + frame_size, exss, 4);
+}
+
+static int dts_hd_pending = 0;
+
+static void LinuxDvbDtsHdStart(Context_t *context, const uint8_t *data, size_t size)
+{
+    getLinuxDVBMutex();
+    if (dts_hd_pending && audiofd != -1 &&
+        context->playback->isPlaying && !context->playback->isPaused)
+    {
+        dts_hd_pending = 0;
+        if (LinuxDvbDtsHasHdExtension(data, size))
+        {
+            linuxdvb_printf(10, "DTS with HD extension, set bypass 0x%02x\n", AUDIOTYPE_DTS_HD);
+            if (ioctl(audiofd, AUDIO_STOP, NULL) == -1)
+            {
+                linuxdvb_err("AUDIO_STOP: ERROR %d, %s\n", errno, strerror(errno));
+            }
+            if (ioctl(audiofd, AUDIO_CLEAR_BUFFER) == -1)
+            {
+                linuxdvb_err("AUDIO_CLEAR_BUFFER: ERROR %d, %s\n", errno, strerror(errno));
+            }
+            if (ioctl(audiofd, AUDIO_SET_BYPASS_MODE, AUDIOTYPE_DTS_HD) < 0)
+            {
+                linuxdvb_err("AUDIO_SET_BYPASS_MODE: ERROR %d, %s\n", errno, strerror(errno));
+                if (ioctl(audiofd, AUDIO_SET_BYPASS_MODE, AUDIOTYPE_DTS) < 0)
+                {
+                    linuxdvb_err("AUDIO_SET_BYPASS_MODE: ERROR %d, %s\n", errno, strerror(errno));
+                }
+            }
+            if (ioctl(audiofd, AUDIO_PLAY) == -1)
+            {
+                linuxdvb_err("AUDIO_PLAY: ERROR %d, %s\n", errno, strerror(errno));
+            }
+            if (ioctl(audiofd, AUDIO_CONTINUE) == -1)
+            {
+                linuxdvb_err("AUDIO_CONTINUE: ERROR %d, %s\n", errno, strerror(errno));
+            }
+        }
+    }
+    releaseLinuxDVBMutex();
 }
 
 static int LinuxDvbMapStreamType(int streamtype, bool primary)
@@ -355,6 +465,7 @@ int LinuxDvbPlay(Context_t  *context, char *type) {
         linuxdvb_printf(20, "0 A %s\n", Encoding);
 
         writer = getWriter(Encoding);
+        dts_hd_pending = writer && writer->caps && AUDIOTYPE_DTS == writer->caps->dvbStreamType && LinuxDvbDtsHdModeUsable();
         
         if (writer == NULL)
         {
@@ -378,7 +489,11 @@ int LinuxDvbPlay(Context_t  *context, char *type) {
             linuxdvb_err("AUDIO_PLAY: ERROR %d, %s\n", errno, strerror(errno));
             ret = cERR_LINUXDVB_ERROR;
         }
-        
+        else
+        {
+            audioRunning = 1;
+        }
+
         if (ioctl(audiofd, AUDIO_CONTINUE) < 0)
         {
             linuxdvb_err("AUDIO_CONTINUE: ERROR %d, %s\n", errno, strerror(errno));
@@ -427,6 +542,7 @@ int LinuxDvbStop(Context_t  *context __attribute__((unused)), char * type)
             RAW_DEBUG_LOG( "[exteplayer3] LinuxDvbStop: AUDIO_CLEAR_BUFFER failed: errno=%d (%s)\n", errno, strerror(errno));
         }
 
+        audioRunning = 0;
         if (ioctl(audiofd, AUDIO_STOP) == -1)
         {
             RAW_DEBUG_LOG( "[exteplayer3] LinuxDvbStop: AUDIO_STOP failed: errno=%d (%s)\n", errno, strerror(errno));
@@ -591,7 +707,32 @@ int LinuxDvbAVSync(Context_t  *context, char *type __attribute__((unused))) {
     return ret;
 }
 
-int LinuxDvbClear(Context_t  *context __attribute__((unused)), char *type) 
+/* Nach einem Rueckwaerts-Seek in AC-3/E-AC-3/DTS-Passthrough bleibt der
+ * Broadcom-Hardware-Decoder nach AUDIO_CLEAR_BUFFER manchmal auf dem alten
+ * Zeitstempel haengen ("cpfa err"/"audio poll error" im dmesg, Zeitsprung
+ * im Ton), weil er den neuen PES-Header-Zustand nicht uebernimmt, bis er
+ * per AUDIO_STOP/AUDIO_SET_BYPASS_MODE/AUDIO_PLAY neu angestossen wird -
+ * EP3_CLEAR_RESTART=0 schaltet das ab, falls es auf einer Box doch stoeren
+ * sollte. */
+static bool LinuxDvbClearRestartsDecoder(int streamType)
+{
+    const char *env = getenv("EP3_CLEAR_RESTART");
+    if (env && env[0] == '0')
+    {
+        return false;
+    }
+    switch (streamType)
+    {
+        case AUDIOTYPE_AC3:
+        case AUDIOTYPE_AC3_PLUS:
+        case AUDIOTYPE_DTS:
+            return true;
+        default:
+            return false;
+    }
+}
+
+int LinuxDvbClear(Context_t  *context __attribute__((unused)), char *type)
 {
     int32_t ret = cERR_LINUXDVB_NO_ERROR;
     uint8_t video = !strcmp("video", type);
@@ -599,8 +740,10 @@ int LinuxDvbClear(Context_t  *context __attribute__((unused)), char *type)
 
     linuxdvb_printf(10, "LinuxDvbClear v%d a%d\n", video, audio);
 
-    if ( (video && videofd != -1) || (audio && audiofd != -1) ) 
+    if ( (video && videofd != -1) || (audio && audiofd != -1) )
     {
+        if (audio && audiofd != -1)
+            (void)LinuxDvbDtsHdModeUsable();
         getLinuxDVBMutex();
 
         if (video && videofd != -1) 
@@ -636,6 +779,27 @@ int LinuxDvbClear(Context_t  *context __attribute__((unused)), char *type)
                     if (ioctl(audiofd, AUDIO_SET_BYPASS_MODE, bypass) < 0)
                     {
                         ioctl(audiofd, AUDIO_SET_BYPASS_MODE, LinuxDvbMapBypassMode(writer->caps->dvbStreamType, false));
+                    }
+                    if (ioctl(audiofd, AUDIO_PLAY) == -1)
+                    {
+                        linuxdvb_err("AUDIO_PLAY: ERROR %d, %s\n", errno, strerror(errno));
+                        ret = cERR_LINUXDVB_ERROR;
+                    }
+                }
+                else if (writer && writer->caps && audioRunning &&
+                         LinuxDvbClearRestartsDecoder(writer->caps->dvbStreamType))
+                {
+                    linuxdvb_printf(10, "clear: audio decoder restarted\n");
+                    if (ioctl(audiofd, AUDIO_STOP, NULL) == -1)
+                    {
+                        linuxdvb_err("AUDIO_STOP: ERROR %d, %s\n", errno, strerror(errno));
+                    }
+                    dts_hd_pending = AUDIOTYPE_DTS == writer->caps->dvbStreamType && LinuxDvbDtsHdModeUsable();
+                    int bypass = LinuxDvbMapBypassMode(writer->caps->dvbStreamType, true);
+                    if (ioctl(audiofd, AUDIO_SET_BYPASS_MODE, bypass) < 0 &&
+                        ioctl(audiofd, AUDIO_SET_BYPASS_MODE, LinuxDvbMapBypassMode(writer->caps->dvbStreamType, false)) < 0)
+                    {
+                        linuxdvb_err("AUDIO_SET_BYPASS_MODE: ERROR %d, %s\n", errno, strerror(errno));
                     }
                     if (ioctl(audiofd, AUDIO_PLAY) == -1)
                     {
@@ -730,6 +894,8 @@ int LinuxDvbSwitch(Context_t  *context, char *type)
     linuxdvb_printf(10, "v%d a%d\n", video, audio);
 
     if ( (video && videofd != -1) || (audio && audiofd != -1) ) {
+        if (audio && audiofd != -1)
+            (void)LinuxDvbDtsHdModeUsable();
         getLinuxDVBMutex();
 
         if (audio && audiofd != -1) {
@@ -740,7 +906,9 @@ int LinuxDvbSwitch(Context_t  *context, char *type)
                 linuxdvb_printf(10, "A %s\n", Encoding);
 
                 writer = getWriter(Encoding);
+                dts_hd_pending = writer && writer->caps && AUDIOTYPE_DTS == writer->caps->dvbStreamType && LinuxDvbDtsHdModeUsable();
 
+                audioRunning = 0;
                 if (ioctl(audiofd, AUDIO_STOP ,NULL) == -1)
                 {
                     linuxdvb_err("AUDIO_STOP: ERROR %d, %s\n", errno, strerror(errno));
@@ -763,12 +931,23 @@ int LinuxDvbSwitch(Context_t  *context, char *type)
                     if (ret < 0)
                     {
                         linuxdvb_err("AUDIO_SET_BYPASS_MODE: ERROR %d, %s\n", errno, strerror(errno));
+                        ret = 0;
                     }
                 }
 
                 if (ioctl(audiofd, AUDIO_PLAY) == -1)
                 {
                     linuxdvb_err("AUDIO_PLAY: ERROR %d, %s\n", errno, strerror(errno));
+                }
+                else
+                {
+                    audioRunning = 1;
+                    /* Bei Spurwechsel im Pause-Zustand direkt wieder anhalten (skyjet18 ca90191) */
+                    if (context->playback && context->playback->isPaused &&
+                        ioctl(audiofd, AUDIO_PAUSE, NULL) == -1)
+                    {
+                        linuxdvb_err("AUDIO_PAUSE: ERROR %d, %s\n", errno, strerror(errno));
+                    }
                 }
                 free(Encoding);
             }
@@ -802,6 +981,9 @@ int LinuxDvbSwitch(Context_t  *context, char *type)
                 else
                 {
                     linuxdvb_printf(10, "found writer %s for encoding %s\n", writer->caps->name, Encoding);
+                    /* Neu gestarteter Decoder braucht die Codec-Daten erneut (skyjet18 e2d5e0f) */
+                    if (writer->reset)
+                        writer->reset();
                     ret = ioctl( videofd, VIDEO_SET_STREAMTYPE, LinuxDvbMapStreamType(writer->caps->dvbStreamType, true));
                     if (ret < 0) ret = ioctl( videofd, VIDEO_SET_STREAMTYPE, LinuxDvbMapStreamType(writer->caps->dvbStreamType, false));
                     if (ret < 0)
@@ -1006,6 +1188,9 @@ static int Write(void  *_context, void *_out)
             call.Version        = 0;
             call.WriteV         = isBufferedOutput ? BufferingWriteV : writev_with_retry;
 
+            if (dts_hd_pending && writer->caps && AUDIOTYPE_DTS == writer->caps->dvbStreamType)
+                LinuxDvbDtsHdStart(context, out->data, out->len);
+
             if (writer->writeData)
             {
                 res = writer->writeData(&call);
@@ -1025,38 +1210,30 @@ static int Write(void  *_context, void *_out)
     return ret;
 }
 
-static int reset(Context_t  *context)
+/* Jeder Command kommt einmal fuer "video" und einmal fuer "audio": nur den
+ * jeweils zugehoerigen Writer zuruecksetzen (skyjet18 ec7cddc). */
+static int reset(Context_t  *context, char *type)
 {
     int ret = cERR_LINUXDVB_NO_ERROR;
     Writer_t*   writer;
     char * Encoding = NULL;
+    uint8_t video = (type != NULL && !strcmp("video", type));
 
-    context->manager->video->Command(context, MANAGER_GETENCODING, &Encoding);
-
-    writer = getWriter(Encoding);
-
-    if (writer == NULL)
-    {
-        linuxdvb_err("unknown video codec %s\n",Encoding);
-        ret = cERR_LINUXDVB_ERROR;
-    } else
-    {
-        writer->reset();
-    }
-
-    free(Encoding);
-
-    context->manager->audio->Command(context, MANAGER_GETENCODING, &Encoding);
+    if (video)
+        context->manager->video->Command(context, MANAGER_GETENCODING, &Encoding);
+    else
+        context->manager->audio->Command(context, MANAGER_GETENCODING, &Encoding);
 
     writer = getWriter(Encoding);
 
     if (writer == NULL)
     {
-        linuxdvb_err("unknown video codec %s\n",Encoding);
+        linuxdvb_err("unknown %s codec %s\n", video ? "video" : "audio", Encoding);
         ret = cERR_LINUXDVB_ERROR;
     } else
     {
-        writer->reset();
+        if (writer->reset)
+            writer->reset();
     }
 
     free(Encoding);
@@ -1080,7 +1257,7 @@ static int Command(void  *_context, OutputCmd_t command, void * argument) {
     }
     case OUTPUT_CLOSE: {
         ret = LinuxDvbClose(context, (char*)argument);
-        reset(context);
+        reset(context, (char*)argument);
         sCURRENT_PTS = 0;
         videoPtsWritten = 0;
         break;
@@ -1092,7 +1269,7 @@ static int Command(void  *_context, OutputCmd_t command, void * argument) {
         break;
     }
     case OUTPUT_STOP: {
-        reset(context);
+        reset(context, (char*)argument);
         ret = LinuxDvbStop(context, (char*)argument);
         sCURRENT_PTS = 0;
         videoPtsWritten = 0;
@@ -1100,7 +1277,7 @@ static int Command(void  *_context, OutputCmd_t command, void * argument) {
     }
     case OUTPUT_FLUSH: {
         ret = LinuxDvbFlush(context, (char*)argument);
-        reset(context);
+        reset(context, (char*)argument);
         sCURRENT_PTS = 0;
         videoPtsWritten = 0;
         break;
@@ -1118,9 +1295,9 @@ static int Command(void  *_context, OutputCmd_t command, void * argument) {
         break;
     }
     case OUTPUT_CLEAR: {
-        reset(context);
+        reset(context, (char*)argument);
         ret = LinuxDvbClear(context, (char*)argument);
-        reset(context);
+        reset(context, (char*)argument);
         sCURRENT_PTS = 0;
         videoPtsWritten = 0;
         break;

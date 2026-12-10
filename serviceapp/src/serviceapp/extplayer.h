@@ -67,6 +67,7 @@ struct PlayerMessage
 		videoFramerateChanged,
 		subtitleAvailable,
 		radioTextAvailable,
+		audioTrackChanged,
 	};
 };
 
@@ -76,7 +77,9 @@ struct audioStream
 	int id;
 	std::string language_code; /* iso-639, if available. */
 	std::string description; /* clear text codec description */
-	audioStream(): id(-1){};
+	int channels; /* 0 = unknown */
+	std::string source_codec; /* echter Quell-Codec vor Software-Decode (z.B. "aac", "dts"), leer = unbekannt */
+	audioStream(): id(-1), channels(0){};
 };
 
 
@@ -277,6 +280,7 @@ public:
 	int audioGetNumberOfTracks(int timeout=0);
 	int audioSelectTrack(int trackId);
 	int audioGetTrackInfo(audioStream& trackInfo, int trackId);
+	int audioGetCurrentTrackInfo(audioStream& trackInfo);
 	int audioGetCurrentTrackNum();
 	int subtitleGetNumberOfTracks(int timeout=0);
 	int subtitleSelectTrack(int trackId);

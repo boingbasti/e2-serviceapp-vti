@@ -187,7 +187,8 @@ static void LinuxDvbBuffThread(Context_t *context)
          * write some portion of data after LinuxDvbBuffFlush,
          * for example after seek.
          */
-        if (nodePtr && !context->playback->isSeeking && context->playback->stamp == nodePtr->stamp)
+        if (nodePtr && !context->playback->isSeeking &&
+            PlaybackStampGet(context) == (uint32_t)(uintptr_t)nodePtr->stamp)
         {
             /* Write data to valid output */
             uint8_t *dataPtr = (uint8_t *)nodePtr + sizeof(BufferingNode_t);

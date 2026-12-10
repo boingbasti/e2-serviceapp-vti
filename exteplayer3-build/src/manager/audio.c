@@ -30,6 +30,7 @@
 #include "manager.h"
 #include "common.h"
 #include "debug.h"
+#include "misc.h"
 
 /* ***************************** */
 /* Makros/Constants              */
@@ -146,24 +147,32 @@ static TrackDescription_t* ManagerList(Context_t  *context __attribute__((unused
     audio_mgr_printf(10, "%s::%s\n", FILENAME, __FUNCTION__);
     if (Tracks != NULL) 
     {
-        tracklist = malloc(sizeof(TrackDescription_t) *((TrackCount) + 1));
+        /* calloc statt malloc: TrackDescription_t hat Felder (z.B. channels),
+         * die hier unten nicht fuer jeden Eintrag explizit gesetzt werden -
+         * ohne Nullinitialisierung waere das Garbage statt 0/unbekannt. */
+        tracklist = calloc((TrackCount) + 1, sizeof(TrackDescription_t));
         if (tracklist == NULL)
         {
             audio_mgr_err("%s:%s malloc failed\n", FILENAME, __FUNCTION__);
             return NULL;
         }
-        
+
         int j = 0;
-        for (i = 0; i < TrackCount; ++i) 
+        for (i = 0; i < TrackCount; ++i)
         {
             if (Tracks[i].pending || Tracks[i].Id < 0)
             {
                 continue;
             }
-            
+
             tracklist[j].Id = Tracks[i].Id;
             tracklist[j].Name = strdup(Tracks[i].Name);
             tracklist[j].Encoding = strdup(Tracks[i].Encoding);
+            {
+                int live_ch = container_ffmpeg_audio_live_channels(Tracks[i].Id);
+                tracklist[j].channels = live_ch > 0 ? live_ch : Tracks[i].channels;
+            }
+            tracklist[j].source_codec = Tracks[i].source_codec;
             ++j;
         }
         tracklist[j].Id = -1;
@@ -273,6 +282,11 @@ static int Command(void  *_context, ManagerCmd_t command, void * argument)
                 track->Id       = Tracks[CurrentTrack].Id;
                 track->Name     = strdup(Tracks[CurrentTrack].Name);
                 track->Encoding = strdup(Tracks[CurrentTrack].Encoding);
+                {
+                    int live_ch = container_ffmpeg_audio_live_channels(Tracks[CurrentTrack].Id);
+                    track->channels = live_ch > 0 ? live_ch : Tracks[CurrentTrack].channels;
+                }
+                track->source_codec = Tracks[CurrentTrack].source_codec;
             }
         }
         else

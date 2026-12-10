@@ -76,6 +76,15 @@ typedef struct Track_s {
      * title-Tag), z.B. VLCs "German (Forced)". Nur fuer Subtitle-Tracks
      * relevant, bei Audio/Video immer 0. */
     int                   is_forced;
+
+    /* Kanalanzahl, nur fuer Audio-Tracks befuellt (0 = unbekannt). */
+    int                   channels;
+
+    /* Echter Quell-Codec vor einer evtl. Software-Decode-Entscheidung
+     * (z.B. "aac", "dts", "truehd"), nur fuer Audio-Tracks befuellt. Zeigt
+     * auf statischen FFmpeg-Speicher aus avcodec_get_name(), NICHT per
+     * free() freigeben. NULL = unbekannt. */
+    const char *          source_codec;
 } Track_t;
 
 typedef struct TrackDescription_s
@@ -90,6 +99,8 @@ typedef struct TrackDescription_s
     int32_t               aspect_ratio_den;
     int                   progressive;
     int                   is_forced;
+    int                   channels;
+    const char *          source_codec;
 
 } TrackDescription_t;
 

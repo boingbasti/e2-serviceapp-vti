@@ -28,6 +28,10 @@ typedef enum {
     STB_OTHER=999,
 } stb_type_t;
 
+/* Reicht als Parametertyp (Pointer, keine Dereferenzierung hier) auch wenn
+ * common.h an dieser Stelle noch nicht eingebunden ist. */
+typedef struct Context_s Context_t;
+
 /* ***************************** */
 /* Makros/Constants              */
 /* ***************************** */
@@ -38,8 +42,25 @@ typedef enum {
 /* ***************************** */
 void PutBits(BitPacker_t * ld, uint32_t code, uint32_t length);
 void FlushBits(BitPacker_t * ld);
-int8_t PlaybackDieNow(int8_t val); 
+int8_t PlaybackDieNow(int8_t val);
 stb_type_t GetSTBType();
+
+/* Vereinheitlichter Stempel fuer "nach diesem Seek/Switch veraltete Pakete
+ * verwerfen" (skyjet18 5462818): context->playback->stamp war bisher ein
+ * void*, den PlaybackSeek() per eigenem lokalen Zaehler und
+ * container_ffmpeg_switch_audio() per direkter Pointer-Arithmetik unabhaengig
+ * voneinander erhoeht haben - beide Stellen jetzt ueber PlaybackStampNew() auf
+ * EINEN gemeinsamen atomaren Zaehler umgestellt, PlaybackStampGet()/-Set()
+ * fuer alle lesenden/schreibenden Zugriffe (linuxdvb_buffering.c, Playback-
+ * Stop, container_ffmpeg_seek()). */
+uint32_t PlaybackStampGet(Context_t *context);
+void PlaybackStampSet(Context_t *context, uint32_t value);
+uint32_t PlaybackStampNew(Context_t *context);
+
+/* Live-Kanalzahl der laufenden Audiospur aus Bitstream-Headern (AC-3/E-AC-3/
+ * ADTS) oder dekodierten PCM-Frames (skyjet18 fa1e1ce + 61472a9). */
+int container_ffmpeg_audio_info_gen(void);
+int container_ffmpeg_audio_live_channels(int32_t track_id);
 
 /* ***************************** */
 /* MISC Functions                */

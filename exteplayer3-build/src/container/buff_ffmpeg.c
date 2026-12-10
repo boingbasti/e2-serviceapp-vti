@@ -46,6 +46,12 @@ static int ffmpeg_do_seek = 0;
 static int ffmpeg_buf_stop = 0;
 
 static Context_t *g_context = 0;
+/* Das EOF-Warten des Lesers: playPts, finishTimeout und pauseTimeout werden
+ * vom lesenden Thread gezaehlt und von Pause/Continue aus main() zurueck-
+ * gesetzt (set_pause_timeout()). Unter einem Mutex, da playPts 64 Bit sind
+ * (zwei Stores auf ARM/MIPS32) und ein Reset nicht in einem Increment
+ * verloren gehen darf. */
+static pthread_mutex_t finishMutex = PTHREAD_MUTEX_INITIALIZER;
 static int64_t playPts = -1;
 static int32_t finishTimeout = 0;
 static int8_t pauseTimeout = 0;
@@ -65,19 +71,28 @@ static int64_t update_max_injected_pts(int64_t pts)
 
 int64_t get_play_pts()
 {
-    return playPts;
+    int64_t pts;
+    pthread_mutex_lock(&finishMutex);
+    pts = playPts;
+    pthread_mutex_unlock(&finishMutex);
+    return pts;
 }
 
 void reset_finish_timeout()
 {
+    pthread_mutex_lock(&finishMutex);
     playPts = -1;
     finishTimeout = 0;
+    pthread_mutex_unlock(&finishMutex);
 }
 
 void set_pause_timeout(uint8_t pause)
 {
-    reset_finish_timeout();
+    pthread_mutex_lock(&finishMutex);
+    playPts = -1;
+    finishTimeout = 0;
     pauseTimeout = pause;
+    pthread_mutex_unlock(&finishMutex);
 }
 
 static int isEOFReached[2] = {0, 0};
@@ -102,34 +117,54 @@ static int is_network_stream(int idx)
 static int8_t is_finish_timeout(int idx)
 {
     int max_iters = TIMEOUT_MAX_ITERS;
+    int32_t count;
     if (is_network_stream(idx))
     {
         max_iters = 100; // 10 seconds for network streams (both Live and VOD)
     }
 
-    if (finishTimeout > max_iters)
+    pthread_mutex_lock(&finishMutex);
+    count = finishTimeout;
+    pthread_mutex_unlock(&finishMutex);
+
+    if (count > max_iters)
     {
         return 1;
     }
     return 0;
 }
 
+static void set_finish_timeout(int32_t count)
+{
+    pthread_mutex_lock(&finishMutex);
+    finishTimeout = count;
+    pthread_mutex_unlock(&finishMutex);
+}
+
 static void update_finish_timeout(int idx)
 {
-    if(0 == pauseTimeout)
+    int8_t paused;
+    pthread_mutex_lock(&finishMutex);
+    paused = pauseTimeout;
+    pthread_mutex_unlock(&finishMutex);
+    if(0 == paused)
     {
         int64_t maxInjectedPts = update_max_injected_pts(-1);
         int64_t currPts = -1;
+        int64_t lastPlayPts;
         int32_t ret = g_context->playback->Command(g_context, PLAYBACK_PTS, &currPts);
+        pthread_mutex_lock(&finishMutex);
         finishTimeout += 1;
-        
+        lastPlayPts = playPts;
+        pthread_mutex_unlock(&finishMutex);
+
         if(maxInjectedPts < 0 || maxInjectedPts == INVALID_PTS_VALUE)
         {
             maxInjectedPts = 0;
         }
-        
+
         //printf("ret[%d] playPts[%"PRId64"] currPts[%"PRId64"] maxInjectedPts[%"PRId64"]\n", ret, playPts, currPts, maxInjectedPts);
-        
+
         /* For local files, if the buffer runs dry, it's always EOF.
          * For network streams (VOD), only close immediately if we actually reached EOF (isEOFReached is true).
          * For network live streams, isEOFReached is false, so it never closes immediately.
@@ -144,17 +179,19 @@ static void update_finish_timeout(int idx)
             should_close_immediately = 1;
         }
 
-        if( should_close_immediately && !progressive_playback && 0 == ret && currPts >= maxInjectedPts && 
+        if( should_close_immediately && !progressive_playback && 0 == ret && currPts >= maxInjectedPts &&
             ((currPts - maxInjectedPts) / 90000) < 2 )
         {
-            /* close immediately 
+            /* close immediately
              */
-            finishTimeout = TIMEOUT_MAX_ITERS + 1;
+            set_finish_timeout(TIMEOUT_MAX_ITERS + 1);
         }
-        else if (0 == ret && (playPts != currPts && maxInjectedPts > currPts))
+        else if (0 == ret && (lastPlayPts != currPts && maxInjectedPts > currPts))
         {
+            pthread_mutex_lock(&finishMutex);
             playPts = currPts;
             finishTimeout = 0;
+            pthread_mutex_unlock(&finishMutex);
         }
     }
 }
@@ -177,7 +214,7 @@ static int32_t ffmpeg_read_wrapper_base(void *opaque, uint8_t *buf, int32_t buf_
             if (partLen > 0)
             {
                 len += partLen;
-                finishTimeout = 0;
+                set_finish_timeout(0);
                 continue;
             }
             else if (is_finish_timeout(idx))
@@ -306,7 +343,7 @@ static void ffmpeg_filler(Context_t *context, int32_t id, int32_t* inpause, int3
     while( (flag == 0 && avContextTab[0] != NULL && avContextTab[0]->pb != NULL && rwdiff > FILLBUFDIFF) || 
            (flag == 1 && hasfillerThreadStarted[id] == 1 && avContextTab[0] != NULL && avContextTab[0]->pb != NULL && rwdiff > FILLBUFDIFF) )
     {
-         if( 0 == PlaybackDieNow(0))
+         if( 0 != PlaybackDieNow(0))
          {
             break;
          }
@@ -696,7 +733,7 @@ static void ffmpeg_buf_free()
     ffmpeg_seek_org = NULL;
     ffmpeg_buf_read = NULL;
     ffmpeg_buf_write = NULL;
-    free(ffmpeg_buf);
+    av_free(ffmpeg_buf);
     ffmpeg_buf = NULL;
     ffmpeg_buf_valid_size = 0;
     ffmpeg_do_seek_ret = 0;

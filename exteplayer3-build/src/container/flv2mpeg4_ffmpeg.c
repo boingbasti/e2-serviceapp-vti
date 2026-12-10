@@ -38,7 +38,8 @@ static int flv2mpeg4_context_write_packet_cb(void *usr_data, int keyframe, int p
     avOut.height     = ctx->track->height;
     avOut.type       = "video";
 
-    if (Write(ctx->out_ctx->output->video->Write, ctx->out_ctx, &avOut, avOut.pts) < 0)
+    if (Write(ctx->out_ctx->output->video->Write, ctx->out_ctx, &avOut, avOut.pts,
+              PlaybackStampGet(ctx->out_ctx)) < 0)
     {
         ffmpeg_err("writing data to video device failed\n");
     }
@@ -66,8 +67,23 @@ static void flv2mpeg4_context_reset(Flv2Mpeg4Context *context)
 {
     if (context == NULL || context->ctx == NULL)
         return;
-    
+
     flv2mpeg4_set_frame(context->ctx, 0, 0);
+}
+
+/* Am Ende des Play-Threads: Konverter (sein ~1MB-Ausgabepuffer, DC-Prediction-
+ * Tabellen) und die Codec-Daten der Extradata-Callback freigeben.
+ * flv2mpeg4_release_ctx() existierte schon, wurde aber nirgends aufgerufen,
+ * dadurch blieb pro FLV1-Wiedergabe ca. 1MB haengen. */
+static void flv2mpeg4_context_close(Flv2Mpeg4Context *context)
+{
+    if (context == NULL)
+        return;
+    if (context->ctx)
+        flv2mpeg4_release_ctx(&context->ctx);
+    free(context->extradata);
+    context->extradata = NULL;
+    context->extradatasize = 0;
 }
 
 static int flv2mpeg4_write_packet(Context_t *out_ctx, Flv2Mpeg4Context *mpeg4p2_ctx, Track_t *track, int64_t *pts_current, int64_t *pts_latest, AVPacket *pkt)

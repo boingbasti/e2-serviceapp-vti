@@ -86,7 +86,7 @@ std::vector<std::string> ExtEplayer3::buildCommand()
 	if (mPlayerOptions.pcmAudioExportEnabled)
 		args.push_back("-K");
 	if (mPlayerOptions.liveSyncEnabled)
-		args.push_back("-Y");
+		args.push_back("-y");
 	return args;
 }
 int ExtEplayer3::start(eMainloop *context)
@@ -188,6 +188,16 @@ void ExtEplayer3::handleJsonOutput(cJSON *json)
 		a.id = cJSON_GetObjectItem(value, "id")->valueint;
 		a.description = cJSON_GetObjectItem(value, "e")->valuestring;
 		a.language_code = cJSON_GetObjectItem(value, "n")->valuestring;
+		cJSON *channels = cJSON_GetObjectItem(value, "c");
+		if (channels != NULL)
+		{
+			a.channels = channels->valueint;
+		}
+		cJSON *source_codec = cJSON_GetObjectItem(value, "o");
+		if (source_codec != NULL && source_codec->valuestring != NULL)
+		{
+			a.source_codec = source_codec->valuestring;
+		}
 		recvAudioTrackCurrent(0, a);
 	}
 	else if (!strcmp(key, "a_l"))
@@ -197,12 +207,32 @@ void ExtEplayer3::handleJsonOutput(cJSON *json)
 		{
 			cJSON *subitem=cJSON_GetArrayItem(value,i);
 			audioStream a;
-			a.id = cJSON_GetObjectItem(subitem, "id")->valueint; 
+			a.id = cJSON_GetObjectItem(subitem, "id")->valueint;
 			a.description = cJSON_GetObjectItem(subitem, "e")->valuestring;
 			a.language_code = cJSON_GetObjectItem(subitem, "n")->valuestring;
+			cJSON *channels = cJSON_GetObjectItem(subitem, "c");
+			if (channels != NULL)
+			{
+				a.channels = channels->valueint;
+			}
+			cJSON *source_codec = cJSON_GetObjectItem(subitem, "o");
+			if (source_codec != NULL && source_codec->valuestring != NULL)
+			{
+				a.source_codec = source_codec->valuestring;
+			}
 			streams.push_back(a);
 		}
 		recvAudioTracksList(0, streams);
+	}
+	else if (!strcmp(key, "a_added"))
+	{
+		/* Spaet einsetzender HLS-Ton (skyjet18 2736be2): exteplayer3 meldet
+		 * selbststaendig, dass gerade zum ersten Mal eine Tonspur
+		 * aufgetaucht ist (Cache dort bereits invalidiert) - Liste und
+		 * aktuelle Spur aktiv nachziehen, sonst bleibt serviceapp bei der
+		 * anfangs leeren Liste von PLAYBACK_PLAY haengen. */
+		sendUpdateAudioTracksList();
+		sendUpdateAudioTrackCurrent();
 	}
 	else if (!strcmp(key, "s_s"))
 	{

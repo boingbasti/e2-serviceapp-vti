@@ -135,17 +135,29 @@ static char *mov_get_text(const char *str, int len)
     const char *p_str = str;
     const char *end = str + len;
 
-    while (p_str < end && !((unsigned char)*p_str & 0x80) && *p_str != ' ')
+    /* tx3g-Sample beginnt mit 16-Bit-Textlaenge, dahinter koennen Style-Boxen folgen */
+    if (len >= 2 && (((unsigned char)str[0] << 8) | (unsigned char)str[1]) <= len - 2)
     {
-        p_str++;
+        p_str = str + 2;
+        len = ((unsigned char)str[0] << 8) | (unsigned char)str[1];
+    }
+    else
+    {
+        while (p_str < end && !((unsigned char)*p_str & 0x80) && *p_str != ' ')
+        {
+            p_str++;
+        }
+
+        len = (int)(end - p_str);
     }
 
-    if (p_str >= end)
+    if (len <= 0)
     {
         return strdup("");
     }
 
-    char *result = malloc(len + 1);
+    /* Escapte Zeichen brauchen bis zu 6 Bytes (\u00XX) */
+    char *result = malloc(6 * (size_t)len + 1);
 
     if (!result)
     {
@@ -159,7 +171,8 @@ static char *mov_get_text(const char *str, int len)
     {
         if (p_str[i] == '\\' && i + 1 < len && p_str[i + 1] == 'N')
         {
-            *out_ptr++ = '\n';
+            *out_ptr++ = '\\';
+            *out_ptr++ = 'n';
             i += 2;
         }
         else if ((unsigned char)p_str[i] < 0x80 || p_str[i] == ' ')
@@ -173,7 +186,15 @@ static char *mov_get_text(const char *str, int len)
                 case '\n': *out_ptr++ = '\\'; *out_ptr++ = 'n'; break;
                 case '\r': *out_ptr++ = '\\'; *out_ptr++ = 'r'; break;
                 case '\t': *out_ptr++ = '\\'; *out_ptr++ = 't'; break;
-                default:   *out_ptr++ = p_str[i];
+                default:
+                    if ((unsigned char)p_str[i] < 0x20)
+                    {
+                        out_ptr += sprintf(out_ptr, "\\u%04x", (unsigned char)p_str[i]);
+                    }
+                    else
+                    {
+                        *out_ptr++ = p_str[i];
+                    }
             }
             i++;
         }
@@ -243,7 +264,17 @@ static char *mov_get_text(const char *str, int len)
 
 static char * json_string_escape(char *str)
 {
-    static char tmp[2048];
+    static char *tmp = NULL;
+    static size_t tmpSize = 0;
+    size_t need = 6 * strlen(str) + 1;
+    if (need > tmpSize)
+    {
+        char *n = realloc(tmp, need);
+        if (!n)
+            return "";
+        tmp = n;
+        tmpSize = need;
+    }
     char *ptr1 = tmp;
     char *ptr2 = str;
     while (*ptr2 != '\0')
@@ -279,7 +310,14 @@ static char * json_string_escape(char *str)
             *ptr1++ = 't';
         break;
         default:
-            *ptr1++ = *ptr2;
+            if ((unsigned char)*ptr2 < 0x20)
+            {
+                ptr1 += sprintf(ptr1, "\\u%04x", (unsigned char)*ptr2);
+            }
+            else
+            {
+                *ptr1++ = *ptr2;
+            }
             break;
         }
         
@@ -380,6 +418,8 @@ static int Write(void *_context, void *data)
         }
 
         Flush();
+        /* Paket stammt noch von der Spur vor dem Wechsel (skyjet18 72eb7b6) */
+        return cERR_SUBTITLE_NO_ERROR;
     }
     context->manager->subtitle->Command(context, MANAGER_GETENCODING, &Encoding);
 

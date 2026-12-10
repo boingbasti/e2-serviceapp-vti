@@ -129,6 +129,128 @@ void E2iSendMsg(const char *format, ...)
     va_end(args);
 }
 
+/* Laenge einer gueltigen UTF-8-Sequenz (2..4 Bytes, kein Overlong, kein
+ * Surrogate, <= U+10FFFF), 0 sonst (skyjet18 fd0635a). */
+static size_t Utf8SequenceLength(const unsigned char *p)
+{
+    unsigned char lo = 0x80;
+    unsigned char hi = 0xBF;
+    size_t len;
+    size_t i;
+
+    if (p[0] >= 0xC2 && p[0] <= 0xDF)
+    {
+        len = 2;
+    }
+    else if (p[0] >= 0xE0 && p[0] <= 0xEF)
+    {
+        len = 3;
+        if (p[0] == 0xE0)
+            lo = 0xA0;
+        else if (p[0] == 0xED)
+            hi = 0x9F;
+    }
+    else if (p[0] >= 0xF0 && p[0] <= 0xF4)
+    {
+        len = 4;
+        if (p[0] == 0xF0)
+            lo = 0x90;
+        else if (p[0] == 0xF4)
+            hi = 0x8F;
+    }
+    else
+    {
+        return 0;
+    }
+
+    if (p[1] < lo || p[1] > hi)
+    {
+        return 0;
+    }
+    for (i = 2; i < len; ++i)
+    {
+        if ((p[i] & 0xC0) != 0x80)
+        {
+            return 0;
+        }
+    }
+    return len;
+}
+
+/* Escapet '"', '\\', Steuerzeichen und ungueltige UTF-8-Bytes (\u00xx) fuer
+ * JSON-Strings, schneidet bei knapper Puffergroesse nie mitten in einer
+ * Escape- oder UTF-8-Sequenz ab (skyjet18 fd0635a). */
+static const char *JsonEscape(char *dst, size_t size, const char *src)
+{
+    const unsigned char *p = (const unsigned char *)(src ? src : "");
+    size_t pos = 0;
+
+    if (size == 0)
+        return "";
+
+    while (*p)
+    {
+        size_t in = 1;
+        size_t out = 1;
+
+        if (*p == '"' || *p == '\\' || *p == '\b' || *p == '\f' ||
+            *p == '\n' || *p == '\r' || *p == '\t')
+        {
+            out = 2;
+        }
+        else if (*p < 0x20)
+        {
+            out = 6;
+        }
+        else if (*p >= 0x80)
+        {
+            in = Utf8SequenceLength(p);
+            if (in)
+            {
+                out = in;
+            }
+            else
+            {
+                in = 1;
+                out = 6;
+            }
+        }
+
+        if (pos + out >= size)
+            break;
+
+        if (out == 1)
+        {
+            dst[pos++] = (char)*p;
+        }
+        else if (out == 2 && in == 1)
+        {
+            dst[pos++] = '\\';
+            switch (*p)
+            {
+                case '\b': dst[pos++] = 'b'; break;
+                case '\f': dst[pos++] = 'f'; break;
+                case '\n': dst[pos++] = 'n'; break;
+                case '\r': dst[pos++] = 'r'; break;
+                case '\t': dst[pos++] = 't'; break;
+                default:   dst[pos++] = (char)*p; break;
+            }
+        }
+        else if (out == 6 && in == 1)
+        {
+            pos += (size_t)snprintf(dst + pos, size - pos, "\\u%04x", (unsigned int)*p);
+        }
+        else
+        {
+            memcpy(dst + pos, p, in);
+            pos += in;
+        }
+        p += in;
+    }
+    dst[pos] = '\0';
+    return dst;
+}
+
 void E2iStartMsg(void)
 {
     flockfile(stderr);
@@ -395,8 +517,23 @@ static int HandleTracks(Manager_t *ptrManager, const PlaybackCmd_t playbackSwitc
     {
         case 'l': 
         {
+        	static int audioTracksCacheGen = 0;
+        	int keep_cache = 1;
+        	if ('a' == argvBuff[0] && ptrManager->tracks_cache != NULL)
+        	{
+        		int gen = container_ffmpeg_audio_info_gen();
+        		if (gen != audioTracksCacheGen)
+        		{
+        			strbuffer_free( ptrManager->tracks_cache );
+        			ptrManager->tracks_cache = NULL;
+        		}
+        	}
         	if( ptrManager->tracks_cache == NULL )
         	{
+        		if ('a' == argvBuff[0])
+        		{
+        			audioTracksCacheGen = container_ffmpeg_audio_info_gen();
+        		}
         		/* read tracks info into cache */
         		ptrManager->tracks_cache = strbuffer_init( 1024 );
         		char tmp_str[1024];
@@ -421,18 +558,34 @@ static int HandleTracks(Manager_t *ptrManager, const PlaybackCmd_t playbackSwitc
 						 * subtitle.c ManagerList) - bei Audio/Video bleibt das Feld in
 						 * TrackDescription_t unbenutzt/uninitialisiert, deshalb hier nicht
 						 * mit ausgeben, um keinen Garbage-Wert ins JSON zu schreiben. */
+						char esc_name[512];
+						const char *safe_name = JsonEscape(esc_name, sizeof(esc_name), TrackList[i].Name);
 						if ('s' == argvBuff[0])
 						{
-							sprintf( tmp_str, "{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\",\"f\":%d}", TrackList[i].Id , TrackList[i].Encoding, TrackList[i].Name, TrackList[i].is_forced);
+							snprintf( tmp_str, sizeof(tmp_str), "{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\",\"f\":%d}", TrackList[i].Id , TrackList[i].Encoding, safe_name, TrackList[i].is_forced);
+						}
+						else if ('a' == argvBuff[0])
+						{
+							/* "c" (channels) nur fuer Audio-Tracks sinnvoll befuellt (siehe
+							 * audio.c ManagerList), fuer serviceapps iAudioTrackInfo/
+							 * iServiceInformation-Erweiterung (sTagChannelMode/sUser+14).
+							 * "o" (source_codec) ist der echte Quell-Codec vor einer evtl.
+							 * Software-Decode-Entscheidung (siehe Track_t in manager.h),
+							 * fuer sTagAudioCodec bei "A_IPCM"/"A_LPCM". */
+							snprintf( tmp_str, sizeof(tmp_str), "{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\",\"c\":%d,\"o\":\"%s\"}", TrackList[i].Id , TrackList[i].Encoding, safe_name, TrackList[i].channels, TrackList[i].source_codec ? TrackList[i].source_codec : "");
 						}
 						else
 						{
-							sprintf( tmp_str, "{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\"}", TrackList[i].Id , TrackList[i].Encoding, TrackList[i].Name);
+							snprintf( tmp_str, sizeof(tmp_str), "{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\"}", TrackList[i].Id , TrackList[i].Encoding, safe_name);
 						}
 						strbuffer_add( ptrManager->tracks_cache, tmp_str );
 
 						free(TrackList[i].Encoding);
 						free(TrackList[i].Name);
+					}
+					if (i == 0)
+					{
+						keep_cache = 0;
 					}
 					strbuffer_add( ptrManager->tracks_cache, "]}\n");
 					free(TrackList);
@@ -440,15 +593,18 @@ static int HandleTracks(Manager_t *ptrManager, const PlaybackCmd_t playbackSwitc
 				else
 				{
 					// not tracks
+					keep_cache = 0;
 					snprintf( tmp_str, sizeof(tmp_str), "{\"%c_%c\": []}\n", argvBuff[0], argvBuff[1]);
 					strbuffer_add( ptrManager->tracks_cache, tmp_str );
 				}
         	}
         	E2iSendMsg("%s", ptrManager->tracks_cache->buffer );
 
-        	if( tracks_cache_disabled )
+        	if( tracks_cache_disabled || !keep_cache )
         	{
-        		/* when tracks cache is disabled, then simply clean it's content */
+        		/* Leere Listen nicht dauerhaft cachen (z.B. spaet einsetzender
+        		 * HLS-Ton, skyjet18 2736be2), sonst liefert der naechste Abruf
+        		 * trotz neuer Spuren weiter []. */
 				strbuffer_free( ptrManager->tracks_cache );
 				ptrManager->tracks_cache = NULL;
         	}
@@ -460,16 +616,22 @@ static int HandleTracks(Manager_t *ptrManager, const PlaybackCmd_t playbackSwitc
             
             TrackDescription_t *track = NULL;
             ptrManager->Command(g_player, MANAGER_GET_TRACK_DESC, &track);
-            if (NULL != track) 
+            if (NULL != track)
             {
-                if ('a' == argvBuff[0] || 's' == argvBuff[0])
+                char esc_name[512];
+                const char *safe_name = JsonEscape(esc_name, sizeof(esc_name), track->Name);
+                if ('a' == argvBuff[0])
                 {
-                    E2iSendMsg("{\"%c_%c\":{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\"}}\n", argvBuff[0], argvBuff[1], track->Id , track->Encoding, track->Name);
+                    E2iSendMsg("{\"%c_%c\":{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\",\"c\":%d,\"o\":\"%s\"}}\n", argvBuff[0], argvBuff[1], track->Id , track->Encoding, safe_name, track->channels, track->source_codec ? track->source_codec : "");
+                }
+                else if ('s' == argvBuff[0])
+                {
+                    E2iSendMsg("{\"%c_%c\":{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\"}}\n", argvBuff[0], argvBuff[1], track->Id , track->Encoding, safe_name);
                 }
                 else // video
                 {
                     E2iSendMsg("{\"%c_%c\":{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\",\"w\":%d,\"h\":%d,\"f\":%u,\"p\":%d,\"an\":%d,\"ad\":%d}}\n", \
-                    argvBuff[0], argvBuff[1], track->Id , track->Encoding, track->Name, track->width, track->height, track->frame_rate, track->progressive, track->aspect_ratio_num, track->aspect_ratio_den);
+                    argvBuff[0], argvBuff[1], track->Id , track->Encoding, safe_name, track->width, track->height, track->frame_rate, track->progressive, track->aspect_ratio_num, track->aspect_ratio_den);
                 }
                 free(track->Encoding);
                 free(track->Name);
@@ -478,7 +640,11 @@ static int HandleTracks(Manager_t *ptrManager, const PlaybackCmd_t playbackSwitc
             else
             {
                 // no tracks
-                if ('a' == argvBuff[0] || 's' == argvBuff[0])
+                if ('a' == argvBuff[0])
+                {
+                    E2iSendMsg("{\"%c_%c\":{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\",\"c\":%d,\"o\":\"%s\"}}\n", argvBuff[0], argvBuff[1], -1, "", "", 0, "");
+                }
+                else if ('s' == argvBuff[0])
                 {
                     E2iSendMsg("{\"%c_%c\":{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\"}}\n", argvBuff[0], argvBuff[1], -1, "", "");
                 }
@@ -555,7 +721,7 @@ static int ParseParams(int argc,char* argv[], PlayFiles_t *playbackFiles, int *p
     int digit_optind = 0;
     int aopt = 0, bopt = 0;
     char *copt = 0, *dopt = 0;
-    while ( (c = getopt(argc, argv, "G:W:H:A:V:U:we3dlsrimvCa:j:n:x:u:c:h:o:p:P:t:9:0:1:4:5:6:7:f:b:F:S:O:T:L:Q:D:g:KY")) != -1)
+    while ( (c = getopt(argc, argv, "G:W:H:A:V:U:we3dlsrimvCa:j:n:x:u:c:h:o:p:P:t:9:0:1:4:5:6:7:f:b:F:S:O:T:L:Q:D:g:Ky")) != -1)
     {
         switch (c) 
         {
@@ -657,7 +823,7 @@ static int ParseParams(int argc,char* argv[], PlayFiles_t *playbackFiles, int *p
             pcm_audio_export_set(1);
             pcmAudioExportRequested = 1;
             break;
-        case 'Y':
+        case 'y':
             printf("Live-Sync start buffering enabled\n");
             setenv("EP3_LIVE_SYNC", "1", 1);
             break;
@@ -841,7 +1007,7 @@ int main(int argc, char* argv[])
     int commandRetVal = -1;
 
     /* inform client that we can handle additional commands */
-    E2iSendMsg("{\"EPLAYER3_EXTENDED\":{\"version\":%d}}\n", 188);
+    E2iSendMsg("{\"EPLAYER3_EXTENDED\":{\"version\":%d}}\n", 189);
 
     PlayFiles_t playbackFiles;
     memset(&playbackFiles, 0x00, sizeof(playbackFiles));
@@ -852,7 +1018,7 @@ int main(int argc, char* argv[])
         printf("[-b size] Linux DVB output buffer size in MB\n");
         printf("[-a 0|1|2|3] AAC software decoding - 1 bit - AAC ADTS, 2 - bit AAC LATM\n");
         printf("[-j ms] AAC PTS dejitter threshold in ms, 0 - disabled (default 60)\n");
-        printf("[-Y] Hold the picture at the start of a live stream until audio is buffered\n");
+        printf("[-y] Hold the picture at the start of a live stream until audio is buffered\n");
         printf("[-e] EAC3 software decoding\n");
         printf("[-3] AC3 software decoding\n");
         printf("[-d] DTS software decoding\n");
@@ -1034,6 +1200,8 @@ int main(int argc, char* argv[])
         commandRetVal = g_player->playback->Command(g_player, PLAYBACK_PLAY, NULL);
         E2iSendMsg("{\"PLAYBACK_PLAY\":{\"sts\":%d}}\n", commandRetVal);
         
+        int audioInfoSentGen = 0;
+
         if (g_player->playback->isPlaying)
         {
             PlaybackDieNowRegisterCallback(TerminateWakeUp);
@@ -1046,6 +1214,7 @@ int main(int argc, char* argv[])
                 snprintf(cmd, sizeof(cmd), "ai%d\n", audioTrackIdx);
                 commandRetVal = HandleTracks(g_player->manager->audio, PLAYBACK_SWITCH_AUDIO, cmd);
             }
+            audioInfoSentGen = container_ffmpeg_audio_info_gen();
             HandleTracks(g_player->manager->audio, (PlaybackCmd_t)-1, "ac");
             
             
@@ -1061,6 +1230,16 @@ int main(int argc, char* argv[])
 
         while(g_player->playback->isPlaying && 0 == PlaybackDieNow(0))
         {
+            /* Live-Kanalzahl geaendert (z.B. 0 -> 6 nach kurzem Probe oder
+             * 5.1 <-> 2.0 Wechsel bei Passthrough-Sendern, skyjet18 61472a9):
+             * aktualisiertes a_c ohne Rueckfrage senden. */
+            int audioInfoGen = container_ffmpeg_audio_info_gen();
+            if (audioInfoGen != audioInfoSentGen)
+            {
+                audioInfoSentGen = audioInfoGen;
+                HandleTracks(g_player->manager->audio, (PlaybackCmd_t)-1, "ac");
+            }
+
             /* we made fgets non blocking */
             if( NULL == ReadCommand(argvBuff, sizeof(argvBuff)-1) )
             {

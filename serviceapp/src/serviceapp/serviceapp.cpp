@@ -897,6 +897,15 @@ void eServiceApp::gotExtPlayerMessage(int message)
 			if (m_has_event_slot) m_event_slot(this, evVideoProgressiveChanged);
 			break;
 		}
+		case PlayerMessage::audioTrackChanged:
+		{
+			/* a_added (spaet einsetzender HLS-Ton, skyjet18 2736be2): die
+			 * zuerst leere Tonspurliste ist jetzt echt gefuellt, Infobar
+			 * soll Tonspurname/-codec neu abfragen. */
+			eDebug("eServiceApp::gotExtPlayerMessage - audioTrackChanged");
+			if (m_has_event_slot) m_event_slot(this, evUpdatedInfo);
+			break;
+		}
 		case PlayerMessage::subtitleAvailable:
 			eDebug("eServiceApp::gotExtPlayerMessage - subtitleAvailable");
 			if (m_has_selected_subtitle_track && isEmbeddedTrack(m_selected_subtitle_track))
@@ -1403,6 +1412,126 @@ void eServiceApp::saveCuesheet()
 }
 
 
+/* Bildet exteplayer3s Encoding-Kuerzel (z.B. "V_HEVC", aus dem "e"-Feld im
+ * JSON) auf die offiziellen Enigma2/Broadcom-sVideoType-Werte ab (siehe
+ * ServiceInfo.py/VideoInfo.py der echten VTi-Firmware). Ohne diese Abbildung
+ * liefert eServiceApp::getInfo(sVideoType) immer resNA (-1). */
+static int videoEncodingToVideoType(const std::string &encoding)
+{
+	if (encoding == "V_MPEG2") return 0;
+	if (encoding == "V_MPEG4/ISO/AVC") return 1;
+	if (encoding == "V_H263") return 2;
+	if (encoding == "V_VC1") return 3;
+	if (encoding == "V_MPEG4") return 4;
+	if (encoding == "V_WMV") return 5;
+	if (encoding == "V_MPEG1") return 6;
+	if (encoding == "V_HEVC") return 7;
+	if (encoding == "V_VP8") return 8;
+	if (encoding == "V_VP9") return 9;
+	if (encoding == "V_AVS") return 16;
+	if (encoding == "V_VP6") return 18;
+	if (encoding == "V_MJPEG") return 30;
+	if (encoding == "V_AVS2") return 40;
+	return -1; // resNA
+}
+
+/* Lesbare Kurzform fuer sTagVideoCodec, analog zu den bereits lesbaren
+ * VTi-Standard-Tags (sTagAudioCodec etc. zeigen auch sonst nie das interne
+ * Matroska-Praefix an). Fallback auf das rohe Encoding, falls unbekannt. */
+static std::string videoEncodingToReadable(const std::string &encoding)
+{
+	if (encoding == "V_MPEG2") return "MPEG2";
+	if (encoding == "V_MPEG4/ISO/AVC") return "H.264";
+	if (encoding == "V_H263") return "H.263";
+	if (encoding == "V_VC1") return "VC1";
+	if (encoding == "V_MPEG4") return "MPEG4";
+	if (encoding == "V_WMV") return "WMV";
+	if (encoding == "V_MPEG1") return "MPEG1";
+	if (encoding == "V_HEVC") return "HEVC";
+	if (encoding == "V_VP8") return "VP8";
+	if (encoding == "V_VP9") return "VP9";
+	if (encoding == "V_AVS") return "AVS";
+	if (encoding == "V_VP6") return "VP6";
+	if (encoding == "V_MJPEG") return "MJPEG";
+	if (encoding == "V_AVS2") return "AVS2";
+	return encoding;
+}
+
+/* Lesbare Kurzform fuer sTagAudioCodec. getDescription() (iAudioTrackInfo,
+ * Tonspurmenue) behaelt bewusst das gewohnte "A_*"-Praefix, hier geht es nur
+ * um die Infobar/ServiceInfo-Anzeige. */
+static std::string audioEncodingToReadable(const std::string &encoding)
+{
+	if (encoding == "A_EAC3") return "E-AC3";
+	if (encoding == "A_AC3") return "AC3";
+	if (encoding == "A_AAC" || encoding == "A_AAC_LATM") return "AAC";
+	if (encoding == "A_DTS") return "DTS";
+	if (encoding == "A_MP3") return "MP3";
+	/* "A_MPEG/L3" ist trotz des Namens tatsaechlich MP2 (AV_CODEC_ID_MP2,
+	 * container_ffmpeg.c), "A_MPEG/L2" wird dort nie erzeugt. */
+	if (encoding == "A_MPEG/L3") return "MPEG";
+	if (encoding == "A_PCM" || encoding == "A_LPCM" || encoding == "A_IPCM") return "PCM";
+	if (encoding == "A_WMA") return "WMA";
+	if (encoding == "A_WMA/PRO") return "WMA Pro";
+	if (encoding == "A_VORBIS") return "Vorbis";
+	if (encoding == "A_OPUS") return "Opus";
+	return encoding;
+}
+
+/* Lesbare Kurzform fuer den echten Quell-Codec (audioStream::source_codec,
+ * aus exteplayer3s avcodec_get_name()), fuer sTagAudioCodec wenn die
+ * description() wegen Software-Decode nur noch "A_IPCM"/"A_LPCM" ist (siehe
+ * audioEncodingToReadable() oben). Leerer Rueckgabewert loest dort den
+ * Fallback auf die rohe description() aus. */
+static std::string sourceCodecToReadable(const std::string &codec)
+{
+	if (codec.empty() || codec == "none" || codec == "unknown_codec") return "";
+	if (codec == "aac" || codec == "aac_latm") return "AAC";
+	if (codec == "ac3") return "AC3";
+	if (codec == "eac3") return "E-AC3";
+	if (codec == "dts") return "DTS";
+	if (codec == "truehd") return "TrueHD";
+	if (codec == "mlp") return "MLP";
+	if (codec == "flac") return "FLAC";
+	if (codec == "mp3") return "MP3";
+	/* mp2 ist bei uns schon immer als "MPEG" bezeichnet, siehe
+	 * audioEncodingToReadable()/"A_MPEG/L3" oben. */
+	if (codec == "mp2") return "MPEG";
+	if (codec == "opus") return "Opus";
+	if (codec == "vorbis") return "Vorbis";
+	if (codec == "wmav1" || codec == "wmav2") return "WMA";
+	if (codec == "wmapro") return "WMA Pro";
+	if (codec == "wmalossless") return "WMA Lossless";
+	if (codec == "amr_nb" || codec == "amr_wb") return "AMR";
+	if (codec.compare(0, 4, "pcm_") == 0) return "PCM";
+	return codec;
+}
+
+/* Kanalanzahl in Broadcast-Notation, z.B. fuer sTagChannelMode und zum
+ * Anhaengen an getDescription() (siehe eServiceApp::getTrackInfo()). */
+static std::string formatAudioChannels(int channels)
+{
+	switch (channels)
+	{
+	case 1: return "1.0";
+	case 2: return "2.0";
+	case 3: return "2.1";
+	case 4: return "4.0";
+	case 5: return "5.0";
+	case 6: return "5.1";
+	case 7: return "6.1";
+	case 8: return "7.1";
+	default:
+		if (channels > 8)
+		{
+			char buf[16];
+			snprintf(buf, sizeof(buf), "%d.0", channels);
+			return buf;
+		}
+		return "";
+	}
+}
+
 // __iAudioTrackSelection
 int eServiceApp::getNumberOfTracks()
 {
@@ -1417,6 +1546,10 @@ RESULT eServiceApp::selectTrack(unsigned int i)
 	{
 		return -1;
 	}
+	/* Tonspurwechsel (z.B. 2.0 -> 5.1) soll Skins/Plugins, die
+	 * sTagChannelMode/sIsMultichannel/sUser+14 abfragen, sofort
+	 * benachrichtigen statt erst beim naechsten zufaelligen Update. */
+	if (m_has_event_slot) m_event_slot(this, evUpdatedInfo);
 	return 0;
 }
 
@@ -1428,7 +1561,41 @@ RESULT eServiceApp::getTrackInfo(iAudioTrackInfo& trackInfo, unsigned int n)
 	{
 		return -1;
 	}
-	trackInfo.m_description = track.description;
+	/* Bei Software-Decode (A_IPCM/A_LPCM) macht das rohe Encoding keinen
+	 * Sinn fuer die Anzeige, siehe sourceCodecToReadable()/sTagAudioCodec
+	 * oben. Mit bekanntem source_codec einen zum Rest des Menues passenden
+	 * "A_<CODEC>"-String bauen statt des nichtssagenden A_IPCM, damit auch
+	 * fuer nicht-aktive Spuren (sTagAudioCodec liefert nur die aktive) der
+	 * echte Quellcodec auslesbar ist. */
+	std::string description = track.description;
+	if (description == "A_IPCM" || description == "A_LPCM")
+	{
+		std::string readable = sourceCodecToReadable(track.source_codec);
+		if (!readable.empty())
+		{
+			/* Leerzeichen/Bindestriche raus ("E-AC3" -> "EAC3", "WMA Pro" ->
+			 * "WMAPro"), damit das Ergebnis zum kompakten "A_XXX"-Stil der
+			 * uebrigen Encoding-Strings passt (betrifft nur Randfaelle bei
+			 * aktivem PCM-Audio-Export, siehe exteplayer.c pcmAudioExportRequested). */
+			std::string compact;
+			for (size_t i = 0; i < readable.size(); ++i)
+			{
+				if (readable[i] != ' ' && readable[i] != '-')
+				{
+					compact += readable[i];
+				}
+			}
+			description = "A_" + compact;
+		}
+	}
+
+	/* Kanalanzahl an die Beschreibung anhaengen (z.B. "A_EAC3 5.1"), damit
+	 * sie direkt im VTi-Tonspurmenue erscheint und ueber audioTracks() auch
+	 * fuer Drittanbieter-Plugins (nicht nur die aktive Spur) auslesbar ist.
+	 * VTis eigener VAudioInfo.py und ServiceInfo.py pruefen Audio-Codecs nur
+	 * per Substring/split(), kein Risiko durch den Zusatz. */
+	std::string channelsStr = formatAudioChannels(track.channels);
+	trackInfo.m_description = channelsStr.empty() ? description : description + " " + channelsStr;
 	trackInfo.m_language = track.language_code;
 	trackInfo.m_pid = track.id;
 	return 0;
@@ -1553,6 +1720,36 @@ static bool matchesGermanIsoCode(const std::string &lower_name)
 	return false;
 }
 
+/* Externe Forced-Untertitel per Dateinamenskonvention erkennen. Plex/Kodi/
+ * Bazarr legen heruntergeladene Forced-Untertitel nach dem Schema
+ * "<Film>.[Sprachcode.]forced.<ext>" ab (z.B. "Film.de.forced.srt",
+ * "Film.deu.forced.srt", oder ganz ohne Sprachcode "Film.forced.srt" bei
+ * haendisch abgelegten Dateien), siehe Plex-Doku zu External Subtitles.
+ * Bewusst nur exakte Suffixe, kein Fuzzy-Match, analog zum strikten
+ * video_base-Abgleich weiter unten. Kombinierte Flags wie "de.sdh.forced"
+ * werden bewusst nicht erkannt, seltener Fall. subtitle_base und video_base
+ * kommen beide aus splitExtension() (nur die letzte Endung abgeschnitten,
+ * der Rest inkl. evtl. ".de.forced" bleibt in subtitle_base stehen). */
+static bool matchesExternalForcedSuffix(const std::string &video_base, const std::string &subtitle_base)
+{
+	if (subtitle_base.size() <= video_base.size()
+			|| subtitle_base.compare(0, video_base.size(), video_base) != 0)
+	{
+		return false;
+	}
+	std::string suffix_lower = subtitle_base.substr(video_base.size());
+	std::transform(suffix_lower.begin(), suffix_lower.end(), suffix_lower.begin(), ::tolower);
+	static const char * const suffixes[] = { ".forced", ".de.forced", ".deu.forced", ".ger.forced" };
+	for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); ++i)
+	{
+		if (suffix_lower == suffixes[i])
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 RESULT eServiceApp::getCachedSubtitle(struct SubtitleTrack &track)
 {
 	if (options->autoTurnOnSubtitles == SUBTITLE_AUTO_OFF)
@@ -1578,8 +1775,7 @@ RESULT eServiceApp::getCachedSubtitle(struct SubtitleTrack &track)
 		 * (z.B. VLCs "German (Forced)": blendet nur bei fremdsprachigen
 		 * Passagen etwas ein). Nie die volle Dialog-Untertitelspur waehlen,
 		 * sonst wuerde bei jedem Film ungewollt der komplette Dialog
-		 * eingeblendet - External-Tracks werden hier bewusst nicht
-		 * beruecksichtigt (kein verlaessliches Forced-Merkmal). */
+		 * eingeblendet. */
 		for (std::vector<struct SubtitleTrack>::iterator it = embedded_tracks.begin(); it != embedded_tracks.end(); ++it)
 		{
 			ssize_t pos = getTrackPosition(*it);
@@ -1602,6 +1798,29 @@ RESULT eServiceApp::getCachedSubtitle(struct SubtitleTrack &track)
 				return 0;
 			}
 		}
+
+		/* Keine eingebettete Forced-Spur gefunden - externe Dateien nach der
+		 * Plex/Kodi/Bazarr-Namenskonvention pruefen (siehe
+		 * matchesExternalForcedSuffix() oben). */
+		std::string forced_video_base, forced_extension;
+		splitExtension(m_ref.path, forced_video_base, forced_extension);
+		for (std::vector<struct SubtitleTrack>::iterator it = external_tracks.begin(); it != external_tracks.end(); ++it)
+		{
+			ssize_t pos = getTrackPosition(*it);
+			if (pos < 0 || (size_t)pos >= m_subtitle_streams.size())
+			{
+				continue;
+			}
+			std::string subtitle_base, subtitle_extension;
+			splitExtension(m_subtitle_streams[pos].path, subtitle_base, subtitle_extension);
+			if (matchesExternalForcedSuffix(forced_video_base, subtitle_base))
+			{
+				track = *it;
+				eDebug("eServiceApp::getCachedSubtitle - selected forced external track by filename convention");
+				return 0;
+			}
+		}
+
 		eDebug("eServiceApp::getCachedSubtitle - forced only mode, no matching forced track found");
 		return -1;
 	}
@@ -1787,7 +2006,39 @@ int eServiceApp::getInfo(int w)
 	case sVideoWidth: return m_width;
 	case sFrameRate: return m_framerate;
 	case sProgressive: return m_progressive;
-	case sAspect: 
+	case sVideoType:
+	{
+		/* exteplayer3 meldet den Codec nur per JSON ("v_c"), nicht ueber
+		 * diese Standard-Enigma2-Schnittstelle - ohne diese Abbildung bleibt
+		 * sVideoType dauerhaft resNA, egal was tatsaechlich laeuft. */
+		videoStream v;
+		if (!player->videoGetTrackInfo(v, 0))
+		{
+			return videoEncodingToVideoType(v.description);
+		}
+		return resNA;
+	}
+	case sIsMultichannel:
+	{
+		audioStream a;
+		if (!player->audioGetCurrentTrackInfo(a) && a.channels > 0)
+		{
+			return a.channels > 2 ? 1 : 0;
+		}
+		return resNA;
+	}
+	case sUser+14:
+		/* Kanalanzahl der aktuellen Tonspur als Zahl, analog zu sUser+13
+		 * (Backend-Name) - fuer Plugins, die mehr als nur 2.0/5.1 brauchen. */
+	{
+		audioStream a;
+		if (!player->audioGetCurrentTrackInfo(a) && a.channels > 0)
+		{
+			return a.channels;
+		}
+		return resNA;
+	}
+	case sAspect:
 	{
 		if (m_height <= 0 || m_width <= 0)
 		{
@@ -1894,6 +2145,45 @@ std::string eServiceApp::getInfoString(int w)
 		return m_meta_title;
 	if (w == sTagArtist)
 		return m_meta_artist;
+	/* sTagVideoCodec/sTagAudioCodec/sTagChannelMode muessen VOR der
+	 * folgenden Sperre behandelt werden - alle drei liegen im gesperrten
+	 * Bereich (w < sUser && w > 26) und wuerden sonst immer "" liefern,
+	 * egal was weiter unten im switch(w) stehen wuerde. */
+	if (w == sTagVideoCodec)
+	{
+		videoStream v;
+		if (!player->videoGetTrackInfo(v, 0))
+		{
+			return videoEncodingToReadable(v.description);
+		}
+		return "";
+	}
+	if (w == sTagAudioCodec)
+	{
+		audioStream a;
+		if (!player->audioGetCurrentTrackInfo(a))
+		{
+			if (a.description == "A_IPCM" || a.description == "A_LPCM")
+			{
+				std::string readable = sourceCodecToReadable(a.source_codec);
+				if (!readable.empty())
+				{
+					return readable;
+				}
+			}
+			return audioEncodingToReadable(a.description);
+		}
+		return "";
+	}
+	if (w == sTagChannelMode)
+	{
+		audioStream a;
+		if (!player->audioGetCurrentTrackInfo(a))
+		{
+			return formatAudioChannels(a.channels);
+		}
+		return "";
+	}
 	if (w < sUser && w > 26 )
 		return "";
 	switch(w)

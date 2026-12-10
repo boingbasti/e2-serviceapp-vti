@@ -60,12 +60,17 @@
 /* Types                         */
 /* ***************************** */
 
+/* Zeitstempel der 30ms-Bloecke werden ab dem ersten Paket hochgezaehlt;
+ * weicht ein Paket-PTS um mehr als 40 ms (3600 Ticks bei 90 kHz) ab, wird
+ * wieder auf den echten Paket-PTS verankert (skyjet18 751149c / OpenVu). */
+#define PCM_REANCHOR_TICKS 3600
+
 /* ***************************** */
 /* Varaibles                     */
 /* ***************************** */
 static uint8_t initialHeader = 1;
 static uint8_t codec_data[18];
-static uint64_t fixed_buffertimestamp;
+static uint64_t fixed_buffertimestamp = INVALID_PTS_VALUE;
 static uint64_t fixed_bufferduration;
 static uint32_t fixed_buffersize;
 static uint8_t *fixed_buffer;
@@ -83,7 +88,7 @@ static int32_t reset()
 {
     initialHeader = 1;
     fixed_bufferfilled = 0;
-    fixed_buffertimestamp = 0;
+    fixed_buffertimestamp = INVALID_PTS_VALUE;
     return 0;
 }
 
@@ -119,15 +124,11 @@ static int32_t writeData(void *_call)
     uint32_t   size = call->len;
     
     /* Nach einem Sprung/Resampler-Reset (bResampling) oder beim allerersten
-     * Schreibvorgang muss der Vor-Sprung-Zeitstempel verworfen werden - sonst
-     * zaehlt fixed_buffertimestamp unten stur in kleinen Schritten weiter,
-     * waehrend das Video schon beim neuen Sprungziel ist. Zusaetzliche
-     * Absicherung: ein Zeitstempel-Sprung von mehr als 500ms gegenueber dem
-     * zuletzt geschriebenen Wert erzwingt ebenfalls eine Neuinitialisierung,
-     * falls bResampling aus irgendeinem Grund nicht gesetzt wurde. */
-    uint8_t ptsJumped = fixed_buffertimestamp > 0 &&
-        llabs((int64_t)call->Pts - (int64_t)fixed_buffertimestamp) > 45000;
-    if( pcmPrivateData->bResampling || NULL == fixed_buffer || initialHeader || ptsJumped )
+     * Schreibvorgang Header und Puffer neu aufsetzen; Drift oder PTS-Spruenge
+     * waehrend der laufenden Wiedergabe (> 40 ms) werden direkt danach ueber
+     * PCM_REANCHOR_TICKS nachgezogen, ohne bereits gepufferte Samples zu
+     * verwerfen und sicher geschuetzt gegen INVALID_PTS_VALUE. */
+    if( pcmPrivateData->bResampling || NULL == fixed_buffer || initialHeader )
     {
         int32_t width = 0;
         int32_t depth = 0;
@@ -205,8 +206,14 @@ static int32_t writeData(void *_call)
         
         uint32_t nfixed_buffersize = rate * 30 / 1000;
         nfixed_buffersize *= channels * depth / 8;
+        /* Keine Kanaele, Rate 0 oder unbekannte Sample-Breite: SIGFPE vermeiden */
+        if (byterate <= 0 || nfixed_buffersize == 0)
+        {
+            pcm_err("no byte rate (channels %d, rate %d, width %d). ignoring...\n", channels, rate, width);
+            return 0;
+        }
         fixed_buffertimestamp = call->Pts;
-        fixed_bufferduration = 90000 * nfixed_buffersize /  byterate;
+        fixed_bufferduration = 90000ULL * nfixed_buffersize / byterate;
         
         if(fixed_buffersize != nfixed_buffersize || NULL == fixed_buffer)
         {
@@ -221,7 +228,28 @@ static int32_t writeData(void *_call)
         initialHeader = 0;
         pcm_printf(40, "PCM fixed_buffersize [%u] [%s]\n", fixed_buffersize, LE ? "LE":"BE");
     }
-    
+
+    /* 30ms-Bloecke werden ab dem ersten Paket hochgezaehlt. Bei verlorenem
+     * Audio (z.B. Werbeuebergang, Paketverlust) oder einem PTS-Sprung ohne
+     * neuen Header laeuft fixed_buffertimestamp sonst dauerhaft asynchron.
+     * Ab > 40 ms Abweichung wird wieder auf call->Pts (abzueglich der bereits
+     * im Block liegenden Samples) nachgezogen (skyjet18 751149c / OpenVu). */
+    if (call->Pts != INVALID_PTS_VALUE && fixed_buffersize > 0 && fixed_bufferduration > 0)
+    {
+        uint64_t filled = (uint64_t)fixed_bufferfilled * fixed_bufferduration / fixed_buffersize;
+        uint64_t expected = call->Pts >= filled ? call->Pts - filled : call->Pts;
+        int64_t diff = (int64_t)(expected - fixed_buffertimestamp);
+
+        if (fixed_buffertimestamp == INVALID_PTS_VALUE ||
+            diff > PCM_REANCHOR_TICKS || diff < -PCM_REANCHOR_TICKS)
+        {
+            pcm_printf(10, "block timestamp %llu -> %llu (packet PTS %llu)\n",
+                       (unsigned long long)fixed_buffertimestamp,
+                       (unsigned long long)expected, (unsigned long long)call->Pts);
+            fixed_buffertimestamp = expected;
+        }
+    }
+
     while (size > 0)
     {        
         uint32_t cpSize = (fixed_buffersize - fixed_bufferfilled);

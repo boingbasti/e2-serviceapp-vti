@@ -1,6 +1,6 @@
 #!/bin/bash
 # Baut exteplayer3 für MIPS (mipsel, VU+ Solo2)
-# Ergebnis: release/exteplayer3_vti_1_188+vti001_mips32el.ipk
+# Ergebnis: release/exteplayer3_vti_1_189+vti001_mips32el.ipk
 set -e
 
 BUILDDIR="$(cd "$(dirname "$0")" && pwd)"
@@ -75,7 +75,7 @@ $CC $SOURCE_FILES \
   -I$SYSROOT/usr/include \
   -L$SYSROOT/usr/lib \
   -L$FFMPEG_LIBS \
-  -Wl,--no-as-needed $SYSROOT/usr/lib/libpthread.so.0 -Wl,--as-needed -ldl -lavformat -lavcodec -lavutil -lswresample -lswscale \
+  -Wl,--no-as-needed $SYSROOT/usr/lib/libpthread.so.0 -Wl,--as-needed -ldl -latomic -lavformat -lavcodec -lavutil -lswresample -lswscale \
   -Wl,-rpath,/usr/lib/exteplayer3_deps \
   -Wl,--allow-shlib-undefined \
   -Wl,--hash-style=sysv \
@@ -116,8 +116,8 @@ chmod 755 "${BUILDDIR}/repack/data_root/usr/lib/exteplayer3_deps"/lib*.so*
 # Erstelle control File
 cat > "${BUILDDIR}/repack/ctrl_root/control" << EOF
 Package: exteplayer3
-Version: 1:188+vti001
-Description: exteplayer3 - media player for E2, built from skyjet18/exteplayer3 master (Version 188). Includes FFmpeg 6.1.1 shared libraries in /usr/lib/exteplayer3_deps/.
+Version: 1:189+vti001
+Description: exteplayer3 - media player for E2, built from skyjet18/exteplayer3 master (Version 189). Includes FFmpeg 6.1.1 shared libraries in /usr/lib/exteplayer3_deps/.
 Section: libs
 Priority: optional
 Maintainer: saufsoldat
@@ -135,10 +135,10 @@ tar czf "${BUILDDIR}/repack/data.tar.gz" -C "${BUILDDIR}/repack/data_root" --own
 tar czf "${BUILDDIR}/repack/control.tar.gz" -C "${BUILDDIR}/repack/ctrl_root" --owner=0 --group=0 ./control
 
 mkdir -p "${BUILDDIR}/../../release"
-ar rcs "${BUILDDIR}/../../release/exteplayer3_vti_1_188+vti001_mips32el.ipk" \
+ar rcs "${BUILDDIR}/../../release/exteplayer3_vti_1_189+vti001_mips32el.ipk" \
   "${BUILDDIR}/repack/debian-binary" \
   "${BUILDDIR}/repack/data.tar.gz" \
   "${BUILDDIR}/repack/control.tar.gz"
 
-echo "IPK: $(ls -lh "${BUILDDIR}/../../release/exteplayer3_vti_1_188+vti001_mips32el.ipk")"
+echo "IPK: $(ls -lh "${BUILDDIR}/../../release/exteplayer3_vti_1_189+vti001_mips32el.ipk")"
 rm -rf "${BUILDDIR}/repack"

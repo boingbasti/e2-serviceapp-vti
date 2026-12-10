@@ -68,7 +68,16 @@ int64_t g_lastPlaybackContinueMonoUs = 0;
 extern void set_pause_timeout(uint8_t pause);
 static int32_t PlaybackTerminate(Context_t  *context);
 
-static int8_t dieNow = 0;
+/* Einmal von der ersten PlaybackDieNow(1) gesetzt, vom Stop aus main() oder
+ * vom Ende des Play-Threads; die Callbacks (Wake-ups von Threads, die in
+ * einem Poll warten) werden von den Output-Threads registriert, waehrend es
+ * eventuell schon gesetzt ist. dieNow ist ein 32-Bit-Int mit Atomic-Zugriff,
+ * __atomic_exchange entscheidet, welcher Aufrufer die Callbacks ausfuehrt.
+ * Slots und dieNow sequentiell konsistent: ein vor dem Stop eingetragener
+ * Callback wird von ihm aufgerufen, ein Thread der seinen erst spaeter
+ * eintraegt sieht dieNow bei seiner naechsten PlaybackDieNow(0)-Abfrage
+ * gesetzt (die jede Warteschleife vor dem Warten stellt). */
+static int32_t dieNow = 0;
 static PlaybackDieNowCallback playbackDieNowCallbacks[MAX_PLAYBACK_DIE_NOW_CALLBACKS] = {NULL};
 
 /* ***************************** */
@@ -76,21 +85,21 @@ static PlaybackDieNowCallback playbackDieNowCallbacks[MAX_PLAYBACK_DIE_NOW_CALLB
 /* ***************************** */
 int8_t PlaybackDieNow(int8_t val)
 {
-    if(val && dieNow == 0)
+    if(val && 0 == __atomic_exchange_n(&dieNow, 1, __ATOMIC_SEQ_CST))
     {
         uint32_t i = 0;
-        dieNow = 1;
         while (i < MAX_PLAYBACK_DIE_NOW_CALLBACKS)
         {
-            if (playbackDieNowCallbacks[i] == NULL)
+            PlaybackDieNowCallback callback = __atomic_load_n(&playbackDieNowCallbacks[i], __ATOMIC_SEQ_CST);
+            if (callback == NULL)
             {
                 break;
             }
-            playbackDieNowCallbacks[i]();
+            callback();
             i += 1;
         }
     }
-    return dieNow;
+    return (int8_t)__atomic_load_n(&dieNow, __ATOMIC_SEQ_CST);
 }
 
 bool PlaybackDieNowRegisterCallback(PlaybackDieNowCallback callback)
@@ -101,22 +110,53 @@ bool PlaybackDieNowRegisterCallback(PlaybackDieNowCallback callback)
         uint32_t i = 0;
         while (i < MAX_PLAYBACK_DIE_NOW_CALLBACKS)
         {
-            if (playbackDieNowCallbacks[i] == callback)
+            PlaybackDieNowCallback slot = __atomic_load_n(&playbackDieNowCallbacks[i], __ATOMIC_SEQ_CST);
+            if (slot == callback)
             {
                 ret = true;
                 break;
             }
-            
-            if (playbackDieNowCallbacks[i] == NULL)
+
+            if (slot == NULL)
             {
-                playbackDieNowCallbacks[i] = callback;
-                ret = true;
-                break;
+                /* ein anderer Thread kann den Slot gleichzeitig nehmen: dann
+                 * wird derselbe Slot noch einmal angeschaut */
+                if (__atomic_compare_exchange_n(&playbackDieNowCallbacks[i], &slot, callback, false,
+                                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                {
+                    ret = true;
+                    break;
+                }
+                continue;
             }
             i += 1;
         }
     }
     return ret;
+}
+
+/* context->playback->stamp war bisher ein void*, den PlaybackSeek() per
+ * eigenem lokalen Zaehler und container_ffmpeg_switch_audio() per direkter
+ * Pointer-Arithmetik unabhaengig voneinander erhoeht haben - beide potenziell
+ * auf denselben Folgewert, wenn sich ein Seek und ein Audio-Switch abwechseln
+ * (skyjet18 5462818). Ein gemeinsamer atomarer Zaehler schliesst das aus. */
+static uint32_t stampCounter = 0;
+
+uint32_t PlaybackStampGet(Context_t *context)
+{
+    return (uint32_t)(uintptr_t)__atomic_load_n(&context->playback->stamp, __ATOMIC_SEQ_CST);
+}
+
+void PlaybackStampSet(Context_t *context, uint32_t value)
+{
+    __atomic_store_n(&context->playback->stamp, (void *)(uintptr_t)value, __ATOMIC_SEQ_CST);
+}
+
+uint32_t PlaybackStampNew(Context_t *context)
+{
+    uint32_t newVal = __atomic_add_fetch(&stampCounter, 1, __ATOMIC_SEQ_CST);
+    PlaybackStampSet(context, newVal);
+    return newVal;
 }
 
 /* ***************************** */
@@ -336,10 +376,19 @@ static int32_t PlaybackContinue(Context_t  *context)
 
         set_pause_timeout(0);
 
+        /* Vor OUTPUT_CONTINUE setzen, nicht danach (live reproduziert):
+         * OUTPUT_CONTINUE kann den FFMPEGThread auf einem
+         * anderen Kern sofort aus dem blockierenden write() aufwachen lassen,
+         * der dann in container_ffmpeg.c umgehend gapExplainedByPause prueft.
+         * Stand dieser Wert zu diesem Zeitpunkt noch auf dem alten Stand,
+         * wertet die Pruefung faelschlich als "nicht durch Pause erklaert"
+         * und loest ein unnoetiges OUTPUT_CLEAR("video") aus -- sichtbar als
+         * Vorwaertssprung beim Fortsetzen nach einer Pause. */
+        __atomic_store_n(&g_lastPlaybackContinueMonoUs, av_gettime_relative(), __ATOMIC_RELEASE);
+
         context->output->Command(context, OUTPUT_CONTINUE, NULL);
 
         context->playback->isPaused     = 0;
-        g_lastPlaybackContinueMonoUs = av_gettime_relative();
         //context->playback->isPlaying  = 1;
         context->playback->isForwarding = 0;
         context->playback->BackWard     = 0;
@@ -363,7 +412,8 @@ static int32_t PlaybackStop(Context_t  *context)
     RAW_DEBUG_LOG( "[exteplayer3] PlaybackStop: enter\n");
     
     PlaybackDieNow(1);
-    context->playback->stamp = (void *)-1;
+    if (context && context->playback)
+        PlaybackStampSet(context, (uint32_t)-1);
 
     if (context && context->playback && context->playback->isPlaying) 
     {
@@ -421,7 +471,8 @@ static int32_t PlaybackTerminate(Context_t  *context)
     } 
     else
     {
-        playback_err("%p %p %d\n", context, context->playback, context->playback->isPlaying);
+        playback_err("%p %p %d\n", context, context ? context->playback : NULL,
+                     context && context->playback ? context->playback->isPlaying : -1);
 
         /* fixme: konfetti: we should return an error here but this seems to be a condition which
          * can happen and is not a real error, which leads to a dead neutrino. should investigate
@@ -433,23 +484,21 @@ static int32_t PlaybackTerminate(Context_t  *context)
     return ret;
 }
 
-static int32_t PlaybackSeek(Context_t  *context, int64_t *pos, uint8_t absolute) 
+static int32_t PlaybackSeek(Context_t  *context, int64_t *pos, uint8_t absolute)
 {
     int32_t ret = cERR_PLAYBACK_NO_ERROR;
-    static uint32_t stamp = 0;
 
     playback_printf(10, "pos: %"PRIu64"\n", *pos);
 
-    if (context->playback->isPlaying && !context->playback->isForwarding && !context->playback->BackWard && !context->playback->SlowMotion && !context->playback->isPaused) 
+    if (context->playback->isPlaying && !context->playback->isForwarding && !context->playback->BackWard && !context->playback->SlowMotion && !context->playback->isPaused)
     {
         context->playback->isSeeking = 1;
         /* We changing current stamp, so all frames with old stamps will be skipped
-         * Without this there could be situation when the ffmpeg thread is 
-         * in the av_read_frame(), so, even if we flushed data,  still 
+         * Without this there could be situation when the ffmpeg thread is
+         * in the av_read_frame(), so, even if we flushed data,  still
          * data from the old position were written
          */
-        stamp += 1;
-        context->playback->stamp = (void *)stamp;
+        PlaybackStampNew(context);
         context->output->Command(context, OUTPUT_CLEAR, NULL);
         if (absolute)
         {
@@ -552,9 +601,17 @@ static int32_t PlaybackSwitchAudio(Context_t  *context, int32_t *track)
 
     if (context && context->playback && context->playback->isPlaying)
     {
-        if (context->manager && context->manager->audio) 
+        if (context->manager && context->manager->audio)
         {
             context->manager->audio->Command(context, MANAGER_GET, &curtrackid);
+            /* ServiceApp stellt gleich nach dem Start seine gecachte Tonspur
+             * wieder her, meist die ohnehin schon aktive: dann nichts zu tun,
+             * kein unnoetiger MANAGER_SET/CONTAINER_SWITCH_AUDIO-Umweg. */
+            if (curtrackid == *track)
+            {
+                playback_printf(10, "track %d plays already\n", *track);
+                return cERR_PLAYBACK_NO_ERROR;
+            }
             context->manager->audio->Command(context, MANAGER_SET, track);
             context->manager->audio->Command(context, MANAGER_GET, &nextrackid);
         }
