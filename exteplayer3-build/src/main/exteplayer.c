@@ -19,8 +19,10 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <getopt.h>
 #include <sched.h>
 #include <signal.h>
 #include <inttypes.h>
@@ -48,6 +50,9 @@
 #define DUMP_BOOL(x) 0 == x ? "false"  : "true"
 
 extern int ffmpeg_av_dict_set(const char *key, const char *value, int flags);
+extern int64_t av_gettime_relative(void);
+extern int LinuxDvbEac3RestartState(void);
+extern uint32_t PlaybackStampNew(Context_t *context);
 extern void       aac_software_decoder_set(const int32_t val);
 extern void  aac_latm_software_decoder_set(const int32_t val);
 extern void        aac_pts_dejitter_set(const int32_t val);
@@ -67,9 +72,16 @@ extern void      hls_quality_mode_set(const int32_t val);
 extern void hls_audio_default_only_set(const int32_t val);
 extern void        verbose_logging_set(const int32_t val);
 extern void       pcm_audio_export_set(const int32_t val);
+extern void        dts_ac3_transcoder_set(const int32_t val);
+extern void     truehd_ac3_transcoder_set(const int32_t val);
+extern void         aac_he_transcoder_set(const int32_t val);
+extern int32_t       audio_transcode_caps(void);
+extern int32_t       container_ffmpeg_chapters(void (*fn)(void *opaque, int32_t id, const ContainerChapter_t *chapter), void *opaque);
+extern int           cover_path_set(const char *path);
 
 extern void pcm_resampling_set(int32_t val);
 extern void stereo_software_decoder_set(int32_t val);
+extern void pcm_audio_channel_set(const int32_t val);
 extern void insert_pcm_as_lpcm_set(int32_t val);
 extern void progressive_playback_set(int32_t val);
 
@@ -79,6 +91,27 @@ extern ContainerHandler_t      ContainerHandler;
 extern ManagerHandler_t        ManagerHandler;
 
 static Context_t *g_player = NULL;
+
+/* Dual mono channel (left 0, stereo 1, right 2), matching iAudioChannelSelection. */
+static int g_audio_channel = OUTPUT_AUDIO_CHANNEL_STEREO;
+
+static int ParseAudioChannel(const char *text)
+{
+    if (!strcmp(text, "0") || !strcmp(text, "left"))
+        return OUTPUT_AUDIO_CHANNEL_LEFT;
+    if (!strcmp(text, "1") || !strcmp(text, "stereo"))
+        return OUTPUT_AUDIO_CHANNEL_STEREO;
+    if (!strcmp(text, "2") || !strcmp(text, "right"))
+        return OUTPUT_AUDIO_CHANNEL_RIGHT;
+    return -1;
+}
+
+static int SelectAudioChannel(int channel)
+{
+    g_audio_channel = channel;
+    pcm_audio_channel_set(channel);
+    return g_player->output->Command(g_player, OUTPUT_AUDIO_CHANNEL, &channel);
+}
 
 static void TerminateAllSockets(void)
 {
@@ -249,6 +282,54 @@ static const char *JsonEscape(char *dst, size_t size, const char *src)
     }
     dst[pos] = '\0';
     return dst;
+}
+
+static int ParseSeekMs(const char *text, int64_t *ms)
+{
+    const char *p = text;
+    int64_t seconds = 0;
+    int64_t fraction = 0;
+    int negative = 0;
+    int digits = 0;
+    int fractional = 0;
+    int scale = 100;
+
+    *ms = 0;
+    while (' ' == *p || '\t' == *p)
+    {
+        ++p;
+    }
+    if ('-' == *p || '+' == *p)
+    {
+        negative = '-' == *p;
+        ++p;
+    }
+    for (; *p >= '0' && *p <= '9'; ++p, ++digits)
+    {
+        if (seconds < 1000000000000LL)
+        {
+            seconds = seconds * 10 + (*p - '0');
+        }
+    }
+    if ('.' == *p)
+    {
+        fractional = 1;
+        for (++p; *p >= '0' && *p <= '9'; ++p, ++digits)
+        {
+            fraction += (*p - '0') * scale;
+            scale /= 10;
+        }
+    }
+    if (!digits)
+    {
+        return -1;
+    }
+    *ms = seconds * 1000 + fraction;
+    if (negative)
+    {
+        *ms = -*ms;
+    }
+    return fractional;
 }
 
 void E2iStartMsg(void)
@@ -424,13 +505,15 @@ static void process_suburi(PlayFiles_t *play_files)
     }
 }
 
-static int kbhit(void)
+static int kbhit(int waitMs)
 {
     struct timeval tv;
     fd_set readfds;
 
-    tv.tv_sec = 1;
-    tv.tv_usec = 0;
+    if (waitMs < 1)
+        waitMs = 1;
+    tv.tv_sec = waitMs / 1000;
+    tv.tv_usec = (waitMs % 1000) * 1000;
 
     FD_ZERO(&readfds);
     FD_SET(0,&readfds);
@@ -447,6 +530,87 @@ static int kbhit(void)
     }
 
     return 0;
+}
+
+/* Einmaliger Audio-Decoder-Neustart plus 0s-Seek fuer DD+ Passthrough auf
+ * VU+ Ultimo 4K / Duo 4K SE (skyjet18 v189 / OpenBH). */
+static void Eac3PassthroughRestart(void)
+{
+    int64_t sec = 0;
+
+    if (!g_player || !g_player->playback || !g_player->playback->isPlaying ||
+        g_player->playback->isPaused)
+        return;
+    PlaybackStampNew(g_player);
+    if (g_player->output && g_player->output->audio)
+        g_player->output->audio->Command(g_player, OUTPUT_SWITCH, (void*)"audio");
+    g_player->playback->Command(g_player, PLAYBACK_SEEK, (void*)&sec);
+}
+
+/* Nativer DD+-Stream auf VU+ Ultimo 4K / Duo 4K SE: zweiter 0s-Seek nach
+ * EAC3_RESEEK_DEFAULT_MS (EP3_EAC3_RESEEK_MS=0 schaltet ihn ab). */
+#define EAC3_RESEEK_DEFAULT_MS 2000
+
+static int64_t eac3ReseekAt = 0;
+
+static void Eac3ReseekSchedule(void)
+{
+    const char *env = getenv("EP3_EAC3_RESEEK_MS");
+    int ms = env ? atoi(env) : EAC3_RESEEK_DEFAULT_MS;
+    Track_t *track = NULL;
+    int64_t length = 0;
+
+    eac3ReseekAt = 0;
+    if (ms <= 0 || !g_player || !g_player->playback ||
+        g_player->playback->isTSLiveMode || g_player->playback->isDash)
+        return;
+    if (g_player->playback->Command(g_player, PLAYBACK_LENGTH, &length) < 0 || length <= 0)
+        return;
+    if (!g_player->manager || !g_player->manager->audio ||
+        g_player->manager->audio->Command(g_player, MANAGER_GET_TRACK, &track) < 0 ||
+        !track || track->transcode || track->inject_as_pcm)
+        return;
+    eac3ReseekAt = av_gettime_relative() / 1000 + ms;
+}
+
+static int Eac3ReseekCancelledBy(const char *cmd)
+{
+    if ('k' == cmd[0] || 'g' == cmd[0] || 'p' == cmd[0] || 'f' == cmd[0] || 'b' == cmd[0])
+        return 1;
+    if ('a' == cmd[0] && 'i' == cmd[1])
+        return 1;
+    if ('a' == cmd[0] && (isdigit((unsigned char)cmd[1]) || '-' == cmd[1]))
+    {
+        int32_t current = -1;
+
+        if (g_player->manager && g_player->manager->audio &&
+            g_player->manager->audio->Command(g_player, MANAGER_GET, &current) == 0 &&
+            current == atoi(cmd + 1))
+            return 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int Eac3ReseekCheck(int *waitMs)
+{
+    int64_t left;
+    int64_t sec = 0;
+
+    if (!eac3ReseekAt)
+        return 0;
+    left = eac3ReseekAt - av_gettime_relative() / 1000;
+    if (left > 0)
+    {
+        if (left < *waitMs)
+            *waitMs = (int)left;
+        return 0;
+    }
+    eac3ReseekAt = 0;
+    if (g_player->playback && g_player->playback->isPlaying && !g_player->playback->isPaused &&
+        !g_player->playback->isForwarding && !g_player->playback->BackWard)
+        g_player->playback->Command(g_player, PLAYBACK_SEEK, (void*)&sec);
+    return 1;
 }
 
 /* Nicht blockierendes Lesen eines Kommandos. Das Ende einer Steuer-Pipe
@@ -502,6 +666,36 @@ static void SetNice(int prio)
         printf("setpriority - failed\n");
     }
 #endif
+}
+
+static void FormatChapter(void *opaque, int32_t id, const ContainerChapter_t *chapter)
+{
+    strbuffer_t *line = opaque;
+    size_t titleSize = strlen(chapter->title) * 6 + 1;
+    char *title = malloc(titleSize);
+    char head[96];
+
+    snprintf(head, sizeof(head), "%s{\"id\":%d,\"s\":%"PRId64",\"e\":%"PRId64",\"t\":\"",
+             id ? "," : "", id, chapter->start_ms, chapter->end_ms);
+    strbuffer_add(line, head);
+    strbuffer_add(line, title ? JsonEscape(title, titleSize, chapter->title) : "");
+    strbuffer_add(line, "\"}");
+    free(title);
+}
+
+static void SendChapters(void)
+{
+    strbuffer_t *line = strbuffer_init(256);
+
+    if (NULL == line)
+    {
+        return;
+    }
+    strbuffer_add(line, "{\"c_l\":[");
+    container_ffmpeg_chapters(FormatChapter, line);
+    strbuffer_add(line, "]}\n");
+    E2iSendMsg("%s", line->buffer ? line->buffer : "{\"c_l\":[]}\n");
+    strbuffer_free(line);
 }
 
 static int HandleTracks(Manager_t *ptrManager, const PlaybackCmd_t playbackSwitchCmd, const char *argvBuff)
@@ -718,13 +912,73 @@ static int ParseParams(int argc,char* argv[], PlayFiles_t *playbackFiles, int *p
     int ret = 0;
     int c;
     int32_t pcmAudioExportRequested = 0;
+    int xcode = 0; /* 1: -Z, 2: -X, 4: -Y, 8: --dts-eac3, 16: --truehd-eac3 */
+    int xcode_eac3 = 0; /* -E */
+    enum
+    {
+        OPT_DTS_AC3 = 0x100,
+        OPT_TRUEHD_AC3,
+        OPT_DTS_EAC3,
+        OPT_TRUEHD_EAC3,
+        OPT_HEAAC_AACLC,
+        OPT_AUDIO_CHANNEL,
+        OPT_COVER
+    };
+    static const struct option long_options[] =
+    {
+        {"dts-ac3",     no_argument, NULL, OPT_DTS_AC3},
+        {"truehd-ac3",  no_argument, NULL, OPT_TRUEHD_AC3},
+        {"dts-eac3",    no_argument, NULL, OPT_DTS_EAC3},
+        {"truehd-eac3", no_argument, NULL, OPT_TRUEHD_EAC3},
+        {"heaac-aaclc", no_argument, NULL, OPT_HEAAC_AACLC},
+        {"audio-channel", required_argument, NULL, OPT_AUDIO_CHANNEL},
+        {"cover",       required_argument, NULL, OPT_COVER},
+        {NULL, 0, NULL, 0}
+    };
     int digit_optind = 0;
     int aopt = 0, bopt = 0;
     char *copt = 0, *dopt = 0;
-    while ( (c = getopt(argc, argv, "G:W:H:A:V:U:we3dlsrimvCa:j:n:x:u:c:h:o:p:P:t:9:0:1:4:5:6:7:f:b:F:S:O:T:L:Q:D:g:Ky")) != -1)
+    while ( (c = getopt_long(argc, argv, "EZXYG:W:H:A:V:U:we3dlsrimvCa:j:n:x:u:c:h:o:p:P:t:9:0:1:4:5:6:7:f:b:F:S:O:T:L:Q:D:g:Ky", long_options, NULL)) != -1)
     {
         switch (c) 
         {
+        case 'Z':
+        case OPT_DTS_AC3:
+            xcode |= 1;
+            break;
+        case 'X':
+        case OPT_TRUEHD_AC3:
+            xcode |= 2;
+            break;
+        case 'Y':
+        case OPT_HEAAC_AACLC:
+            xcode |= 4;
+            break;
+        case 'E':
+            xcode_eac3 = 1;
+            break;
+        case OPT_DTS_EAC3:
+            xcode |= 8;
+            break;
+        case OPT_TRUEHD_EAC3:
+            xcode |= 16;
+            break;
+        case OPT_AUDIO_CHANNEL:
+            g_audio_channel = ParseAudioChannel(optarg);
+            if (g_audio_channel < 0)
+            {
+                printf("--audio-channel: left, stereo or right (0, 1, 2), not \"%s\"\n", optarg);
+                g_audio_channel = OUTPUT_AUDIO_CHANNEL_STEREO;
+                ret = -1;
+            }
+            break;
+        case OPT_COVER:
+            if (cover_path_set(optarg) < 0)
+            {
+                printf("Invalid --cover path (must be inside /tmp): \"%s\"\n", optarg ? optarg : "");
+                ret = -1;
+            }
+            break;
         case 'G':
             g_graphic_sub_path = optarg;
             break;
@@ -743,7 +997,8 @@ static int ParseParams(int argc,char* argv[], PlayFiles_t *playbackFiles, int *p
         case 'a':
         {
             int flag = atoi(optarg);
-            printf("Software decoder will be used for AAC codec\n");
+            printf("AAC: %s decoder, AAC LATM: %s decoder\n",
+                   flag & 0x01 ? "software" : "receiver", flag & 0x02 ? "software" : "receiver");
             aac_software_decoder_set(flag & 0x01);
             aac_latm_software_decoder_set(flag & 0x02);
             break;
@@ -757,15 +1012,15 @@ static int ParseParams(int argc,char* argv[], PlayFiles_t *playbackFiles, int *p
             eac3_software_decoder_set(1);
             break;
         case 'A':
-            printf("Software decoder will be used for AMR codec\n");
+            printf("Software decoder for AMR: %s\n", atoi(optarg) ? "on" : "off");
             amr_software_decoder_set(atoi(optarg));
             break;
         case 'V':
-            printf("Software decoder will be used for VORBIS codec\n");
+            printf("Software decoder for VORBIS: %s\n", atoi(optarg) ? "on" : "off");
             vorbis_software_decoder_set(atoi(optarg));
             break;
         case 'U':
-            printf("Software decoder will be used for OPUS codec\n");
+            printf("Software decoder for OPUS: %s\n", atoi(optarg) ? "on" : "off");
             opus_software_decoder_set(atoi(optarg));
             break;
         case '3':
@@ -953,6 +1208,48 @@ static int ParseParams(int argc,char* argv[], PlayFiles_t *playbackFiles, int *p
         dts_software_decoder_set(1);
         wma_software_decoder_set(1);
         mp3_software_decoder_set(1);
+        if (xcode)
+        {
+            printf("Audio transcoding (-Z, -X, -Y) is off: the PCM export (-K) takes the decoded audio\n");
+        }
+    }
+    else if (xcode)
+    {
+        const int32_t caps = audio_transcode_caps();
+        int32_t to[2] = {
+            ((xcode & 8) || ((xcode & 1) && xcode_eac3)) ? 2 : ((xcode & 1) ? 1 : 0),
+            ((xcode & 16) || ((xcode & 2) && xcode_eac3)) ? 2 : ((xcode & 2) ? 1 : 0)
+        };
+        int want_eac3 = to[0] == 2 || to[1] == 2;
+        int want_dolby = to[0] || to[1];
+        int i;
+        for (i = 0; i < 2; ++i)
+        {
+            if (to[i] == 2 && !(caps & 4))
+                to[i] = (caps & 1) ? 1 : 0;
+            else if (to[i] == 1 && !(caps & 1))
+                to[i] = 0;
+        }
+        if (want_eac3 && !(caps & 4))
+            printf("No E-AC-3 encoder in this FFmpeg: -E, --dts-eac3 and --truehd-eac3 are ignored%s\n", (caps & 1) ? ", AC3 is used" : "");
+        else if (want_dolby && !(caps & 1) && !(caps & 4))
+            printf("No AC3 encoder in this FFmpeg: -Z and -X are ignored\n");
+        if (to[0] && to[0] == to[1])
+            printf("DTS and TrueHD will be transcoded to %s 5.1\n", to[0] == 2 ? "E-AC-3" : "AC3");
+        else
+        {
+            if (to[0])
+                printf("DTS will be transcoded to %s 5.1\n", to[0] == 2 ? "E-AC-3" : "AC3");
+            if (to[1])
+                printf("TrueHD will be transcoded to %s 5.1\n", to[1] == 2 ? "E-AC-3" : "AC3");
+        }
+        if ((xcode & 4) && !(caps & 2))
+            printf("No AAC encoder in this FFmpeg: -Y is ignored\n");
+        else if (xcode & 4)
+            printf("HE-AAC will be transcoded to AAC-LC\n");
+        dts_ac3_transcoder_set(to[0]);
+        truehd_ac3_transcoder_set(to[1]);
+        aac_he_transcoder_set((xcode & 4) && (caps & 2));
     }
 
     if (0 == ret && optind < argc)
@@ -991,6 +1288,32 @@ static void *PlaybackInitThread(PlaybackInitParams_t *params)
 	return NULL;
 }
 
+static void SendExtended(int trick)
+{
+#ifndef HAVE_KEYFRAME_TRICK
+    (void)trick;
+#endif
+    E2iSendMsg("{\"EPLAYER3_EXTENDED\":{\"version\":%d,\"forcedonly\":1,\"xcode\":%d"
+#ifdef HAVE_KEYFRAME_TRICK
+               ",\"trick\":%d"
+#endif
+               ",\"achannel\":1,\"cover\":1,\"c_l\":1,\"seekms\":1}}\n",
+               190, audio_transcode_caps()
+#ifdef HAVE_KEYFRAME_TRICK
+               , trick
+#endif
+               );
+}
+
+#ifdef HAVE_KEYFRAME_TRICK
+/* the server of the input does not send the ranges asked for: the front end
+ * (ServiceApp) disables winding from the next key press on */
+static void TrickLost(void)
+{
+    SendExtended(0);
+}
+#endif
+
 int main(int argc, char* argv[]) 
 {
     pthread_t termThread;
@@ -1007,7 +1330,10 @@ int main(int argc, char* argv[])
     int commandRetVal = -1;
 
     /* inform client that we can handle additional commands */
-    E2iSendMsg("{\"EPLAYER3_EXTENDED\":{\"version\":%d}}\n", 189);
+    SendExtended(1);
+#ifdef HAVE_KEYFRAME_TRICK
+    ffmpeg_trick_lost_cb = TrickLost;
+#endif
 
     PlayFiles_t playbackFiles;
     memset(&playbackFiles, 0x00, sizeof(playbackFiles));
@@ -1022,6 +1348,14 @@ int main(int argc, char* argv[])
         printf("[-e] EAC3 software decoding\n");
         printf("[-3] AC3 software decoding\n");
         printf("[-d] DTS software decoding\n");
+        printf("[-Z] [--dts-ac3] DTS transcoding to AC3 5.1 (also with -d)\n");
+        printf("[-X] [--truehd-ac3] TrueHD/MLP transcoding to AC3 5.1\n");
+        printf("[-E] -Z and -X transcode to E-AC-3 5.1 instead of AC3\n");
+        printf("[--dts-eac3] DTS transcoding to E-AC-3 5.1, with or without -Z\n");
+        printf("[--truehd-eac3] TrueHD/MLP transcoding to E-AC-3 5.1, with or without -X\n");
+        printf("[-Y] [--heaac-aaclc] HE-AAC transcoding to AAC-LC (not with -a)\n");
+        printf("[--audio-channel left|stereo|right] dual mono channel at start (0|1|2, default stereo; stdin am<n>)\n");
+        printf("[--cover path] embedded cover written raw to path inside /tmp (message {\"cover\":{...}})\n");
         printf("[-m] MP3 software decoding\n");
         printf("[-A 0|1] disable|enable AMR software decoding\n");
         printf("[-V 0|1] disable|enable VORBIS software decoding\n");
@@ -1120,6 +1454,9 @@ int main(int argc, char* argv[])
     //Set LINUX DVB additional write buffer size 
     if (linuxDvbBufferSizeMB)
         g_player->output->Command(g_player, OUTPUT_SET_BUFFER_SIZE, &linuxDvbBufferSizeMB);
+
+    if (OUTPUT_AUDIO_CHANNEL_STEREO != g_audio_channel)
+        SelectAudioChannel(g_audio_channel);
     
     g_player->manager->video->Command(g_player, MANAGER_REGISTER_UPDATED_TRACK_INFO, UpdateVideoTrack);
     if (strncmp(playbackFiles.szFirstFile, "rtmp", 4) && strncmp(playbackFiles.szFirstFile, "ffrtmp", 4))
@@ -1154,7 +1491,7 @@ int main(int argc, char* argv[])
             if( NULL == ReadCommand(argvBuff, sizeof(argvBuff)-1) )
             {
                 /* wait for data - max 1s */
-                kbhit();
+                kbhit(1000);
                 continue;
             }
 
@@ -1197,6 +1534,9 @@ int main(int argc, char* argv[])
         
         commandRetVal = g_player->output->Command(g_player, OUTPUT_OPEN, NULL);
         E2iSendMsg("{\"OUTPUT_OPEN\":{\"sts\":%d}}\n", commandRetVal);
+        /* Kapitel bereits vor PLAYBACK_PLAY melden, damit InfoBarCueSheetSupport
+         * sie beim evStart direkt ueber downloadCuesheet() sieht. */
+        SendChapters();
         commandRetVal = g_player->playback->Command(g_player, PLAYBACK_PLAY, NULL);
         E2iSendMsg("{\"PLAYBACK_PLAY\":{\"sts\":%d}}\n", commandRetVal);
         
@@ -1243,14 +1583,31 @@ int main(int argc, char* argv[])
             /* we made fgets non blocking */
             if( NULL == ReadCommand(argvBuff, sizeof(argvBuff)-1) )
             {
-                /* wait for data - max 1s */
-                kbhit();
+                int eac3Restart = LinuxDvbEac3RestartState();
+                int waitMs;
+
+                if (2 == eac3Restart)
+                {
+                    Eac3PassthroughRestart();
+                    Eac3ReseekSchedule();
+                    continue;
+                }
+                /* wait for data - max 1s, 20 ms while a DD+ restart is close */
+                waitMs = (1 == eac3Restart) ? 20 : 1000;
+                if (Eac3ReseekCheck(&waitMs))
+                    continue;
+                kbhit(waitMs);
                 continue;
             }
 
             if(0 == argvBuff[0])
             {
                 continue;
+            }
+
+            if (eac3ReseekAt && Eac3ReseekCancelledBy(argvBuff))
+            {
+                eac3ReseekAt = 0;
             }
             
             switch(argvBuff[0])
@@ -1262,11 +1619,41 @@ int main(int argc, char* argv[])
             }
             case 'a': 
             {
+                /* am0 left, am1 stereo, am2 right; am alone reports the selection */
+                if ('m' == argvBuff[1])
+                {
+                    int channel = -1;
+                    commandRetVal = 0;
+                    if (1 == sscanf(argvBuff + 2, "%d", &channel))
+                    {
+                        if (channel >= OUTPUT_AUDIO_CHANNEL_LEFT && channel <= OUTPUT_AUDIO_CHANNEL_RIGHT)
+                            commandRetVal = SelectAudioChannel(channel);
+                        else
+                            commandRetVal = -1;
+                    }
+                    E2iSendMsg("{\"a_m\":{\"m\":%d,\"sts\":%d}}\n", g_audio_channel, commandRetVal);
+                    break;
+                }
                 HandleTracks(g_player->manager->audio, PLAYBACK_SWITCH_AUDIO, argvBuff);
             break;
             }
             case 's': 
             {
+                /* so1: only forced cues, so0: all cues; so alone reports it */
+                if ('o' == argvBuff[1])
+                {
+                    int on = -1;
+                    commandRetVal = 0;
+                    if (1 == sscanf(argvBuff + 2, "%d", &on))
+                    {
+                        if (0 == on || 1 == on)
+                            subtitle_forced_only_set(on);
+                        else
+                            commandRetVal = -1;
+                    }
+                    E2iSendMsg("{\"s_o\":{\"o\":%d,\"sts\":%d}}\n", subtitle_forced_only_get(), commandRetVal);
+                    break;
+                }
                 HandleTracks(g_player->manager->subtitle, PLAYBACK_SWITCH_SUBTITLE, argvBuff);
             break;
             }
@@ -1280,6 +1667,11 @@ int main(int argc, char* argv[])
             }
             case 'c':
             {
+                if ('l' == argvBuff[1])
+                {
+                    SendChapters();
+                    break;
+                }
                 commandRetVal = g_player->playback->Command(g_player, PLAYBACK_CONTINUE, NULL);
                 E2iSendMsg("{\"PLAYBACK_CONTINUE\":{\"sts\":%d}}\n", commandRetVal);
                 break;
@@ -1333,7 +1725,32 @@ int main(int argc, char* argv[])
                 int64_t length = 0;
                 int32_t lengthInt = 0;
                 int64_t sec = 0;
-                int8_t force = ('f' == argvBuff[1]) ? 1 : 0; // f - force, c - check
+                int64_t gotoMs = 0;
+                int8_t after = ('a' == argvBuff[1]) ? 1 : 0; // a - as f, at or after the target
+                int8_t force = ('f' == argvBuff[1] || after) ? 1 : 0; // f - force, c - check
+
+                if (ParseSeekMs(argvBuff + 2, &gotoMs) > 0 || after)
+                {
+                    if (0 <= gotoMs || force)
+                    {
+                        commandRetVal = g_player->playback->Command(g_player, PLAYBACK_LENGTH, (void*)&length);
+                        E2iSendMsg("{\"PLAYBACK_LENGTH\":{\"length\":%"PRId64", \"sts\":%d}}\n", length, commandRetVal);
+
+                        if (10 <= length || force)
+                        {
+                            int64_t ms = gotoMs;
+                            if (!force && gotoMs >= length * 1000)
+                            {
+                                ms = (length - 10) * 1000;
+                            }
+                            commandRetVal = g_player->playback->Command(g_player,
+                                after ? PLAYBACK_SEEK_ABS_MS_AFTER : PLAYBACK_SEEK_ABS_MS, (void*)&ms);
+                            E2iSendMsg("{\"PLAYBACK_SEEK_ABS\":{\"sec\":%"PRId64", \"ms\":%"PRId64", \"after\":%d, \"sts\":%d}}\n",
+                                       ms / 1000, ms, after, commandRetVal);
+                        }
+                    }
+                    break;
+                }
                 
                 sscanf(argvBuff+2, "%d", &gotoPos);
                 if(0 <= gotoPos || force)
@@ -1481,6 +1898,10 @@ int main(int argc, char* argv[])
                 break;
             }
             }
+        }
+        if (g_player->container && g_player->container->selectedContainer)
+        {
+            g_player->container->selectedContainer->Command(g_player, CONTAINER_STOP, NULL);
         }
         RAW_DEBUG_LOG("[exteplayer3] Main loop exited, calling OUTPUT_CLOSE\n");
         g_player->output->Command(g_player, OUTPUT_CLOSE, NULL);

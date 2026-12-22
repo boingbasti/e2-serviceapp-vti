@@ -183,8 +183,16 @@ static int PlaybackOpen(Context_t  *context, PlayFiles_t *pFiles)
     }
 
     char * extension = NULL;
+    char * old_uri = context->playback->uri;
 
     context->playback->uri = strdup(uri);
+    if (old_uri != uri)
+        free(old_uri);
+    if (!context->playback->uri)
+    {
+        playback_err("cannot allocate the uri\n");
+        return cERR_PLAYBACK_ERROR;
+    }
 
     context->playback->isFile = 0;
     context->playback->isHttp = 0;
@@ -333,6 +341,83 @@ static int PlaybackPlay(Context_t  *context)
     return ret;
 }
 
+#ifdef HAVE_KEYFRAME_TRICK
+static int32_t PlaybackContinue(Context_t  *context);
+static int32_t PlaybackSeekCmd(Context_t *context, int64_t *pos, ContainerCmd_t containerCmd);
+
+/* the stream PTS to play on from after the trick play */
+static int64_t trickResumePts = INVALID_PTS_VALUE;
+
+static void PlaybackTrickEnd(Context_t *context)
+{
+    int64_t pts = 0;
+
+    if (context->container && context->container->selectedContainer &&
+        context->container->selectedContainer->Command(context, CONTAINER_TRICK, &pts) == 0 &&
+        pts != INVALID_PTS_VALUE)
+    {
+        trickResumePts = pts;
+    }
+    context->playback->isForwarding = 0;
+    context->playback->BackWard     = 0;
+    context->playback->Speed        = 1;
+}
+
+/* A seek while it winds, or while the picture stands after a trick play
+ * that failed: the trick play ends as with c, at the picture on screen,
+ * which a relative seek goes from; then the seek is done as any other. */
+static void PlaybackTrickEndForSeek(Context_t *context)
+{
+    if (!context->playback->isPlaying || context->playback->isPaused ||
+        !(context->playback->isForwarding || context->playback->BackWard))
+    {
+        return;
+    }
+    playback_printf(10, "seek while winding: the trick play ends\n");
+    PlaybackTrickEnd(context);
+    __atomic_store_n(&g_lastPlaybackContinueMonoUs, av_gettime_relative(), __ATOMIC_RELEASE);
+    context->output->Command(context, OUTPUT_CONTINUE, NULL);
+    context->playback->SlowMotion = 0;
+}
+
+/* Wind forwards (speed > 1) or backwards (speed < 0) on keyframes. */
+static int32_t PlaybackTrick(Context_t *context, int32_t speed)
+{
+    int32_t ret = cERR_PLAYBACK_NO_ERROR;
+    int64_t arg = speed;
+
+    playback_printf(10, "speed %d\n", speed);
+
+    if (speed == 0 || speed == 1)
+    {
+        return PlaybackContinue(context);
+    }
+    if (!context->playback->isPlaying || context->playback->isSeeking || context->playback->SlowMotion)
+    {
+        playback_err("trick play not possible\n");
+        return cERR_PLAYBACK_ERROR;
+    }
+    if (context->container->selectedContainer->Command(context, CONTAINER_TRICK, &arg) != 0)
+    {
+        return cERR_PLAYBACK_ERROR;
+    }
+    if (context->playback->isPaused)
+    {
+        set_pause_timeout(0);
+        __atomic_store_n(&g_lastPlaybackContinueMonoUs, av_gettime_relative(), __ATOMIC_RELEASE);
+        context->output->Command(context, OUTPUT_CONTINUE, NULL);
+        context->playback->isPaused = 0;
+    }
+    trickResumePts = INVALID_PTS_VALUE;
+    context->playback->isForwarding = speed > 0;
+    context->playback->BackWard     = speed < 0;
+    context->playback->Speed        = speed;
+
+    playback_printf(10, "exiting with value %d\n", ret);
+    return ret;
+}
+#endif
+
 static int PlaybackPause(Context_t  *context) 
 {
     int ret = cERR_PLAYBACK_NO_ERROR;
@@ -341,6 +426,13 @@ static int PlaybackPause(Context_t  *context)
 
     if (context->playback->isPlaying && !context->playback->isPaused) 
     {
+#ifdef HAVE_KEYFRAME_TRICK
+        /* the picture of the trick play stays, continue goes on from it */
+        if (context->playback->isForwarding || context->playback->BackWard)
+        {
+            PlaybackTrickEnd(context);
+        }
+#endif
         set_pause_timeout(1);
         
         context->playback->isPaused     = 1;
@@ -376,6 +468,13 @@ static int32_t PlaybackContinue(Context_t  *context)
 
         set_pause_timeout(0);
 
+#ifdef HAVE_KEYFRAME_TRICK
+        if (context->playback->isForwarding || context->playback->BackWard)
+        {
+            PlaybackTrickEnd(context);
+        }
+#endif
+
         /* Vor OUTPUT_CONTINUE setzen, nicht danach (live reproduziert):
          * OUTPUT_CONTINUE kann den FFMPEGThread auf einem
          * anderen Kern sofort aus dem blockierenden write() aufwachen lassen,
@@ -394,6 +493,17 @@ static int32_t PlaybackContinue(Context_t  *context)
         context->playback->BackWard     = 0;
         context->playback->SlowMotion   = 0;
         context->playback->Speed        = 1;
+
+#ifdef HAVE_KEYFRAME_TRICK
+        /* play on from the last picture of the trick play */
+        if (trickResumePts != INVALID_PTS_VALUE)
+        {
+            /* to the ms of the picture, not to the whole second before it */
+            int64_t ms = trickResumePts / 90;
+            trickResumePts = INVALID_PTS_VALUE;
+            PlaybackSeekCmd(context, &ms, CONTAINER_SEEK_ABS_MS);
+        }
+#endif
     }
     else
     {
@@ -484,31 +594,44 @@ static int32_t PlaybackTerminate(Context_t  *context)
     return ret;
 }
 
-static int32_t PlaybackSeek(Context_t  *context, int64_t *pos, uint8_t absolute)
+static int32_t PlaybackSeekCmd(Context_t *context, int64_t *pos, ContainerCmd_t containerCmd)
 {
     int32_t ret = cERR_PLAYBACK_NO_ERROR;
 
     playback_printf(10, "pos: %"PRIu64"\n", *pos);
 
+#ifdef HAVE_KEYFRAME_TRICK
+    PlaybackTrickEndForSeek(context);
+#endif
     if (context->playback->isPlaying && !context->playback->isForwarding && !context->playback->BackWard && !context->playback->SlowMotion && !context->playback->isPaused)
     {
+        uint8_t wasSeeking = context->playback->isSeeking;
+        uint32_t oldStamp = PlaybackStampGet(context);
         context->playback->isSeeking = 1;
         /* We changing current stamp, so all frames with old stamps will be skipped
          * Without this there could be situation when the ffmpeg thread is
          * in the av_read_frame(), so, even if we flushed data,  still
-         * data from the old position were written
-         */
+         * data from the old position were written.
+         * Queue the container seek BEFORE OUTPUT_CLEAR so relative seeks capture
+         * the PosBound-protected PTS before PosBoundReset() clears the start guard. */
         PlaybackStampNew(context);
-        context->output->Command(context, OUTPUT_CLEAR, NULL);
-        if (absolute)
+        ret = context->container->selectedContainer->Command(context, containerCmd, pos);
+        if (ret == 0)
         {
-            context->container->selectedContainer->Command(context, CONTAINER_SEEK_ABS, pos);
+#ifdef HAVE_KEYFRAME_TRICK
+            /* the position was the picture of the trick play until now */
+            trickResumePts = INVALID_PTS_VALUE;
+#endif
+            ret = context->output->Command(context, OUTPUT_CLEAR, NULL);
+            if (ret < 0)
+                playback_err("failed to clear output for seek\n");
         }
         else
         {
-            context->container->selectedContainer->Command(context, CONTAINER_SEEK, pos);
+            PlaybackStampSet(context, oldStamp);
+            playback_err("failed to queue seek\n");
         }
-        context->playback->isSeeking = 0;
+        context->playback->isSeeking = wasSeeking;
     } 
     else
     {
@@ -519,6 +642,11 @@ static int32_t PlaybackSeek(Context_t  *context, int64_t *pos, uint8_t absolute)
     playback_printf(10, "exiting with value %d\n", ret);
 
     return ret;
+}
+
+static int32_t PlaybackSeek(Context_t  *context, int64_t *pos, uint8_t absolute)
+{
+    return PlaybackSeekCmd(context, pos, absolute ? CONTAINER_SEEK_ABS : CONTAINER_SEEK);
 }
 
 static int32_t PlaybackPts(Context_t  *context, int64_t *pts)
@@ -532,6 +660,13 @@ static int32_t PlaybackPts(Context_t  *context, int64_t *pts)
     if (context->playback->isPlaying)
     {
         ret = context->output->Command(context, OUTPUT_PTS, pts);
+#ifdef HAVE_KEYFRAME_TRICK
+        /* the position in the stream, not the scaled PTS of the trick play */
+        if (ret == 0 && (context->playback->isForwarding || context->playback->BackWard))
+        {
+            context->container->selectedContainer->Command(context, CONTAINER_TRICK_PTS, pts);
+        }
+#endif
     } 
     else
     {
@@ -623,6 +758,7 @@ static int32_t PlaybackSwitchAudio(Context_t  *context, int32_t *track)
 
         if(nextrackid != curtrackid)
         {
+            PlaybackStampNew(context);
 
             //PlaybackPause(context);
             if (context->output && context->output->audio)
@@ -772,6 +908,16 @@ static int32_t Command(void* _context, PlaybackCmd_t command, void *argument)
             ret = PlaybackSeek(context, (int64_t*)argument, -1);
             break;
         }
+        case PLAYBACK_SEEK_ABS_MS:
+        {
+            ret = PlaybackSeekCmd(context, (int64_t*)argument, CONTAINER_SEEK_ABS_MS);
+            break;
+        }
+        case PLAYBACK_SEEK_ABS_MS_AFTER:
+        {
+            ret = PlaybackSeekCmd(context, (int64_t*)argument, CONTAINER_SEEK_ABS_MS_AFTER);
+            break;
+        }
         case PLAYBACK_PTS: 
         {
             ret = PlaybackPts(context, (int64_t*)argument);
@@ -797,6 +943,18 @@ static int32_t Command(void* _context, PlaybackCmd_t command, void *argument)
             ret = PlaybackInfo(context, (char**)argument);
             break;
         }
+#ifdef HAVE_KEYFRAME_TRICK
+        case PLAYBACK_FASTFORWARD:
+        {
+            ret = PlaybackTrick(context, *(int32_t *)argument);
+            break;
+        }
+        case PLAYBACK_FASTBACKWARD:
+        {
+            ret = PlaybackTrick(context, -*(int32_t *)argument);
+            break;
+        }
+#endif
         case PLAYBACK_GET_FRAME_COUNT: 
         { 
             ret = PlaybackGetFrameCount(context, (uint64_t*)argument);
@@ -835,11 +993,12 @@ PlaybackHandler_t PlaybackHandler = {
     0,          //isSubtitle
     0,          //abortRequested
     &Command,   //Command
-    "",         //uri
+    NULL,       //uri
     0,          //size
     0,          //noprobe
     0,          //isLoopMode
     0,          //isTSLiveMode
+    0,          //isDash
 	10000,      //httpTimeout
     NULL,       //stamp
 };

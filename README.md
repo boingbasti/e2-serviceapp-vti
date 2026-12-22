@@ -43,6 +43,16 @@ Details zu Lizenzen und übernommenen/eigenen Anteilen je Komponente stehen in [
 - DASH startet bei mehreren Tonspuren derselben Sprache jetzt automatisch mit der besseren (z. B. 5.1 statt Stereo), statt immer die erste Repräsentation im Manifest zu nehmen
 - Videocodec und Audiokanäle über die Standard-Enigma2-Schnittstellen (`iServiceInformation`) abrufbar, für Drittanbieter-Plugins mit Mediainfo-Anzeige, inklusive echtem Quellcodec bei Software-Decode statt generischem „PCM"
 - Erkennung externer Forced-Untertiteldateien anhand des Dateinamens (z. B. `Film.de.forced.srt`), wie sie Plex, Kodi und Bazarr anlegen
+- Vor- und Zurückspulen mit `<<`/`>>` von Keyframe zu Keyframe
+- Grafische Untertitel (PGS, DVB, XSUB), auch im Modus „Nur Forced"
+- Kapitel aus MKV/MP4 als Sprungmarken, ohne die eigene `.cuts`-Datei zu verändern
+- Beschreibung aus einer `.eit`-Datei neben lokalen Filmen in der Filmliste
+- Optionale Echtzeit-Umwandlung von DTS/TrueHD in Dolby Digital (Plus) und HE-AAC in AAC-LC
+- Dual-Mono-Tonspuren (links/rechts wählbar), Sprünge auf die Millisekunde, eingebettete Cover für Plugins und Skins
+- HLG-HDR auf der VU+ Duo 4K Lite unter VTi 16
+- Automatischer Neuaufbau abgebrochener Live-Streams, gemerkte Tonspur pro IPTV-Sender
+- Verschlüsselte Streams per `#sapp_key=` für Wiedergabe und Aufnahme
+- 5001/5002-Aufnahmen mit neuen Versuchen bei Verbindungsfehlern und eigener Fehlermeldung statt „Festplatte voll?"
 
 Vollständige Liste aller Fixes mit technischem Hintergrund: [CHANGELOG.md](CHANGELOG.md).
 

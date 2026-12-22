@@ -106,6 +106,10 @@ ssize_t writev_with_retry(int fd, const struct iovec *iov, int ic);
 ssize_t WriteWithRetry(Context_t *context, int pipefd, int fd, void *pDVBMtx, const void *buf, int size);
 void FlushPipe(int pipefd);
 
+int LinuxDvbAudioWriteQuiescing(int fd);
+int LinuxDvbAudioWriteTryEnter(int fd);
+void LinuxDvbAudioWriteLeave(int fd);
+
 ssize_t WriteExt(WriteV_t _call, int fd, void *data, size_t size);
 
 // Subtitles
@@ -135,6 +139,9 @@ typedef struct {
 
     uint32_t         width;
     uint32_t         height;
+
+    /* not 0: only rectangles with the forced flag are sent */
+    int              forcedOnly;
 } WriterSubCallData_t;
 
 typedef struct SubWriter_s {

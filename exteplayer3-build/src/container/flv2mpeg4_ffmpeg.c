@@ -13,6 +13,7 @@ typedef struct
     int extradatasize;
     
     Context_t *out_ctx;
+    uint32_t dropped;
     Track_t   *track;
 } Flv2Mpeg4Context;
 
@@ -106,6 +107,12 @@ static int flv2mpeg4_write_packet(Context_t *out_ctx, Flv2Mpeg4Context *mpeg4p2_
 
     uint32_t time_ms = (uint32_t)(track->pts / 90);
     
-    return flv2mpeg4_process_flv_packet(mpeg4p2_ctx->ctx, 0, pkt->data, pkt->size, time_ms);
+    if (flv2mpeg4_process_flv_packet(mpeg4p2_ctx->ctx, 0, pkt->data, pkt->size, time_ms) < 0)
+    {
+        if (mpeg4p2_ctx->dropped++ % 100 == 0)
+            ffmpeg_err("FLV1 picture dropped, the conversion to MPEG-4 failed (%u so far)\n", mpeg4p2_ctx->dropped);
+        return -1;
+    }
+    return 0;
 }
 

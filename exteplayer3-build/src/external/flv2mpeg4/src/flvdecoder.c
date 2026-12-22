@@ -177,7 +177,7 @@ static const VLCtab vlc_table_mv[] = //mv_vlc: table_size=538 table_allocated=10
 static int __inline decode_DC(BR* p)
 {
 	int level = get_bits(p, 8);
-	if ((level & 0x7f) == 0) { printf("illigal dc\n"); return -1; }
+	if ((level & 0x7f) == 0) { flv_log("illigal dc\n"); return -1; }
 	if (level == 255) level = 128;
 	
 //	printf("DC: %d\n", level);
@@ -193,7 +193,7 @@ static int __inline decode_AC(BR* p, BLOCK* block, int escape_type, int i)
 		code = get_vlc(p, vlc_table_rl_inter, 9, 2);
 		if (code < 0)
 		{
-			printf("invalid Huffman code in getblock()\n");
+			flv_log("invalid Huffman code in getblock()\n");
 			return -1;
 		}
 	
@@ -235,7 +235,7 @@ static int __inline decode_AC(BR* p, BLOCK* block, int escape_type, int i)
 		}
 				
 		i += run;
-		if (i >= 64) { printf("run overflow..\n"); return -1; }
+		if (i >= 64) { flv_log("run overflow..\n"); return -1; }
 		block->block[zig_zag_scan[i]] = level;
 		if (last) break;
 		i++;
@@ -248,7 +248,7 @@ static int __inline decode_AC(BR* p, BLOCK* block, int escape_type, int i)
 static int __inline decode_intra_block(BR* p, BLOCK* block, int escape_type, int coded)
 {
 	int level = decode_DC(p);
-	if (level < 0) { printf("dc error.\n"); return -1; }
+	if (level < 0) { flv_log("dc error.\n"); return -1; }
 
 	block->block[0] = level;
 	block->last_index = 0;
@@ -343,7 +343,7 @@ static int __inline decode_intra_mb_internal(BR* p, MICROBLOCK* mb, int escape_t
 	int i;
 
 	cbpy = get_cbpy(p);
-	if (cbpy < 0) { printf("cbpy error\n"); return -1; }
+	if (cbpy < 0) { flv_log("cbpy error\n"); return -1; }
 		
 	cbp = (cbpc & 3) | (cbpy << 2);
 	
@@ -368,7 +368,7 @@ static int __inline decode_inter_mb_internal(BR* p, MICROBLOCK* mb, int escape_t
 	int i;
 
 	cbpy = get_cbpy(p);
-	if (cbpy < 0) { printf("cbpy error\n"); return -1; }
+	if (cbpy < 0) { flv_log("cbpy error\n"); return -1; }
 	
 	cbpy ^= 0xF;
 	cbp = (cbpc & 3) | (cbpy << 2);
@@ -411,7 +411,7 @@ int decode_I_mb(BR* p, MICROBLOCK* mb, int escape_type, int qscale)
 {
 	int dquant;
 	int cbpc = get_intra_MCBPC(p);
-	if (cbpc < 0) { printf("intra_MCBPC error\n"); return -1; }
+	if (cbpc < 0) { flv_log("intra_MCBPC error\n"); return -1; }
 	
 	dquant = cbpc & 4;
 	if (decode_intra_mb_internal(p, mb, escape_type, qscale, cbpc, dquant) < 0) return -1;
@@ -430,7 +430,7 @@ int decode_P_mb(BR* p, MICROBLOCK* mb, int escape_type, int qscale)
 {
 	int cbpc = get_inter_MCBPC(p);
 
-	if (cbpc == -1) { printf("inter_MCBPC error\n"); return -1; }
+	if (cbpc == -1) { flv_log("inter_MCBPC error\n"); return -1; }
 	if (cbpc == -2)
 	{
 		mb->skip = 1;

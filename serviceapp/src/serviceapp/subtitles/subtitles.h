@@ -22,13 +22,22 @@ struct subtitleStream
     subtitleStream(): id(-1), is_forced(false){};
 };
 
+struct subtitleImage
+{
+    int x, y, w, h;
+    std::string file;
+    subtitleImage(): x(0), y(0), w(0), h(0){};
+};
+
 struct subtitleMessage
 {
     uint32_t start_ms;
     uint32_t duration_ms;
     uint32_t end_ms;
     std::string text;
-    subtitleMessage(): start_ms(0), duration_ms(0), end_ms(0){};
+    bool graphic;
+    std::vector<subtitleImage> images;
+    subtitleMessage(): start_ms(0), duration_ms(0), end_ms(0), graphic(false){};
 };
 
 // endtime, message

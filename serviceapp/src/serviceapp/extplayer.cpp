@@ -1,4 +1,5 @@
 #include <time.h>
+#include <unistd.h>
 #include <extplayer.h>
 #include <cJSON/cJSON.h>
 #include <error.h>
@@ -26,54 +27,41 @@ void PlayerApp::handleJsonStr(const std::string& data)
 }
 void PlayerApp::handleOutput(const std::string& mydata)
 {
-	//FIXME
 	std::size_t pos = 0;
 	std::size_t startpos = 0;
 
+	/* Zeilenweise parsen: Nicht-JSON-Zeilen (z.B. Debug-Text auf stderr)
+	 * einzeln verwerfen, gueltige JSON-Zeilen danach im selben Puffer
+	 * aber weiter verarbeiten. */
 	while((pos = mydata.find('\n', pos)) != std::string::npos)
 	{
+		std::string line = mydata.substr(startpos, pos - startpos);
 		if (truncated)
 		{
-			/* Nicht-JSON-Zeile (z.B. Treiber-Debug-Text, der sich mit dem
-			 * JSON-Steuerprotokoll denselben stderr-Kanal teilt) nur fuer
-			 * diese eine Zeile verwerfen, nicht per return den kompletten
-			 * restlichen Lesepuffer inklusive aller darauf folgenden,
-			 * gueltigen JSON-Zeilen wegwerfen (war vorher der Fall). */
-			if (mydata[pos-1] == '}')
-			{
-				handleJsonStr(jsonstr + mydata.substr(startpos, pos - startpos));
-			}
+			line = jsonstr + line;
 			jsonstr = "";
 			truncated = 0;
 		}
-		else
-		{
-			/* mydata[startpos] statt mydata[0]: der Start dieser konkreten
-			 * Zeile entscheidet, nicht das erste Byte des gesamten Puffers
-			 * (das bei spaeteren Zeilen im selben Puffer nichts mehr ueber
-			 * die aktuelle Zeile aussagt). */
-			if (mydata[startpos] == '{')
-			{
-				handleJsonStr(mydata.substr(startpos, pos - startpos));
-			}
-			jsonstr = "";
-			truncated = 0;
-		}
-		pos+=1;
+		if (!line.empty() && line[0] == '{')
+			handleJsonStr(line);
+		pos += 1;
 		startpos = pos;
 	}
-	if (startpos != std::string::npos && startpos != mydata.length())
+	if (startpos < mydata.length())
 	{
-		//std::cout << "remains: " << mydata.length()-startpos;
-		if (mydata[mydata.length()-1] == '}')
+		std::string rest = mydata.substr(startpos);
+		if (truncated)
+			rest = jsonstr + rest;
+		if (!rest.empty() && rest[0] == '{' && rest[rest.length() - 1] == '}')
 		{
-			handleJsonStr(mydata.substr(startpos, mydata.length() - pos));
+			handleJsonStr(rest);
+			jsonstr = "";
 			truncated = 0;
 		}
 		else
 		{
 			truncated = 1;
-			jsonstr = mydata.substr(startpos);
+			jsonstr = rest;
 		}
 	}
 }
@@ -118,7 +106,7 @@ int PlayerApp::processStart(eMainloop *context)
 	console->stderrAvail = [this](const char *data)    { stderrAvail(data); };
 	const std::vector<std::string> args = buildCommand();
 	eDebugNoNewLine("PlayerApp::processStart: ");
-	char **cargs = (char **) malloc(sizeof(char *) * args.size()+1);
+	char **cargs = (char **) malloc(sizeof(char *) * (args.size() + 1));
 	for (size_t i=0; i <= args.size(); i++)
 	{
 		// execvp needs args array terminated with NULL
@@ -130,7 +118,11 @@ int PlayerApp::processStart(eMainloop *context)
 		else
 		{
 			cargs[i] = strdup(args[i].c_str());
-			if (i != 0 && cargs[i][0] != '-')
+			bool prevIsSecretOpt = (i > 0 && (args[i - 1] == "-5" || args[i - 1] == "-6" || args[i - 1] == "-7"));
+			bool isSecretKv = (args[i].find("decryption_key=") != std::string::npos);
+			if (prevIsSecretOpt || isSecretKv)
+				eDebugNoNewLine("\"***\" ");
+			else if (i != 0 && cargs[i][0] != '-')
 				eDebugNoNewLine("\"%s\" ", cargs[i]);
 			else
 				eDebugNoNewLine("%s ", cargs[i]);
@@ -301,11 +293,28 @@ int PlayerBackend::resume()
 	return 0;
 }
 
+int PlayerBackend::fastForward(int speed)
+{
+	if (!playbackStarted || !pPlayer->canWind())
+		return -1;
+	if (myTimer && !myTimer->isActive())
+		myTimer->start(mTimerDelay, false);
+	return pPlayer->sendFastForward(speed) < 0 ? -1 : 0;
+}
+
 int PlayerBackend::seekTo(int seconds)
 {
 	if (!playbackStarted)
 		return -1;
 	pPlayer->sendSeekTo(seconds);
+	return 0;
+}
+
+int PlayerBackend::seekToMs(int mseconds)
+{
+	if (!playbackStarted)
+		return -1;
+	pPlayer->sendSeekToMs(mseconds);
 	return 0;
 }
 
@@ -349,7 +358,7 @@ int PlayerBackend::getLength(int& mseconds)
 
 int PlayerBackend::getErrorMessage(errorMessage& error)
 {
-	if (!playbackStarted || !pErrorMessage)
+	if (!pErrorMessage)
 	{
 		return -1;
 	}
@@ -361,6 +370,14 @@ int PlayerBackend::audioGetNumberOfTracks(int timeout)
 {
 	pPlayer->sendUpdateAudioTracksList();
 	return mAudioStreams.size();
+}
+
+int PlayerBackend::audioSelectChannel(int channel)
+{
+	if (channel < 0 || channel > 2 || !pPlayer->canSelectChannel())
+		return -1;
+	mAudioChannel = channel;
+	return pPlayer->sendAudioChannel(channel);
 }
 
 int PlayerBackend::audioGetCurrentTrackNum()
@@ -501,6 +518,7 @@ void PlayerBackend::recvStarted(int status)
 void PlayerBackend::recvStopped(int retval)
 {
 	eDebug("PlayerBackend::recvStopped - retval = %d", retval);
+	mExitCode = retval;
 	if (gotPlayerMessage && !m_stopping) gotPlayerMessage(PlayerMessage::stop);
 }
 
@@ -526,8 +544,11 @@ void PlayerBackend::recvResumed(int status)
 
 void PlayerBackend::recvAudioTracksList(int status, std::vector<audioStream>& streams)
 {
-	if(!status) 
+	if (!status)
+	{
 		mAudioStreams = streams;
+		if (gotPlayerMessage) gotPlayerMessage(PlayerMessage::audioTracksChanged);
+	}
 }
 
 void PlayerBackend::recvAudioTrackCurrent(int status, audioStream& stream)
@@ -595,9 +616,12 @@ void PlayerBackend::recvAudioTrackSelected(int status, int trackId)
 }
 
 void PlayerBackend::recvSubtitleTracksList(int status, std::vector<subtitleStream>& streams)
-{ 
-	if(!status) 
+{
+	if (!status)
+	{
 		mSubtitleStreams = streams;
+		if (gotPlayerMessage) gotPlayerMessage(PlayerMessage::subtitleTracksChanged);
+	}
 }
 
 void PlayerBackend::recvSubtitleTrackCurrent(int status, subtitleStream& stream)
@@ -669,6 +693,18 @@ void PlayerBackend::recvSubtitleMessage(subtitleMessage& sub)
 	if (gotPlayerMessage) gotPlayerMessage(PlayerMessage::subtitleAvailable);
 }
 
+void PlayerBackend::recvSubtitleFlush()
+{
+	while (!mSubtitles.empty())
+	{
+		const std::vector<subtitleImage> &images = mSubtitles.front().images;
+		for (size_t i = 0; i < images.size(); i++)
+			unlink(images[i].file.c_str());
+		mSubtitles.pop();
+	}
+	if (gotPlayerMessage) gotPlayerMessage(PlayerMessage::subtitleFlush);
+}
+
 void PlayerBackend::recvMetadata(const std::string &radiotext, const std::string &title, const std::string &artist)
 {
 	if (radiotext == mRadioText && title == mMetaTitle && artist == mMetaArtist)
@@ -677,6 +713,24 @@ void PlayerBackend::recvMetadata(const std::string &radiotext, const std::string
 	mMetaTitle = title;
 	mMetaArtist = artist;
 	if (gotPlayerMessage) gotPlayerMessage(PlayerMessage::radioTextAvailable);
+}
+
+void PlayerBackend::recvChapters(std::vector<chapterEntry>& chapters)
+{
+	mChapters = chapters;
+	if (gotPlayerMessage) gotPlayerMessage(PlayerMessage::chaptersChanged);
+}
+
+void PlayerBackend::recvCover(const std::string& file)
+{
+	if (!file.empty() && gotPlayerMessage)
+		gotPlayerMessage(PlayerMessage::coverAvailable);
+}
+
+void PlayerBackend::recvWindEnd(int direction)
+{
+	if (gotPlayerMessage)
+		gotPlayerMessage(direction < 0 ? PlayerMessage::windStart : PlayerMessage::windEnd);
 }
 
 int PlayerBackend::getSubtitles(std::queue< subtitleMessage >& subtitles)

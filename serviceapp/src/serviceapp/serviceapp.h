@@ -98,7 +98,29 @@ class eServiceApp: public iPlayableService, public iPauseableService, public iSe
 	static bool isEmbeddedTrack(const SubtitleTrack &track);
 	static bool isExternalTrack(const SubtitleTrack &track);
 	void pullSubtitles();
+	void discardQueuedSubtitles();
+	void addSubtitles(std::queue<subtitleMessage> &pulled);
 	void pushSubtitles();
+
+	/* Grafische Untertitel (PGS, DVB, XSUB ueber exteplayer3 -G):
+	 * m_graphic_page haelt die aktuelle Seite im Speicher, da VTi eine
+	 * eDVBSubtitlePage nach 7,5 s automatisch ausblendet (Refreshtimer 5 s). */
+	eDVBSubtitlePage m_graphic_page;
+	bool m_graphic_shown;
+	bool m_pango_shown;
+	uint32_t m_graphic_start_ms;
+	uint32_t m_graphic_end_ms;
+	int64_t m_graphic_shown_at;
+	int m_forced_only_pid;
+	bool m_forced_only_active;
+	void addGraphicSubtitle(const subtitleMessage &sub);
+	void removePastGraphicSubtitles(int32_t decoder_ms);
+	void showGraphicSubtitle(const subtitleMessage &sub);
+	void hideGraphicSubtitle();
+	void hideTextSubtitle();
+	void updateGraphicSubtitle(int32_t decoder_ms, int32_t &next_timer);
+	void clearEmbeddedSubtitlePages(bool hide, const std::set<std::string> *keep = NULL);
+
 	void signalEventUpdatedInfo();
 
 #ifdef HAVE_EPG
@@ -115,15 +137,45 @@ class eServiceApp: public iPlayableService, public iPauseableService, public iSe
 	static void s_pushSubtitles(eServiceApp *self) { self->pushSubtitles(); }
 	static void s_signalEventUpdatedInfo(eServiceApp *self) { self->signalEventUpdatedInfo(); }
 	static void s_gotExtPlayerMessage(int msg, eServiceApp *self) { self->gotExtPlayerMessage(msg); }
+	static void s_liveReconnect(eServiceApp *self) { self->liveReconnect(); }
+	static void s_checkLiveRestart(eServiceApp *self) { self->checkLiveRestart(); }
 #ifdef HAVE_EPG
 	static void s_updateEpgCacheNowNext(eServiceApp *self) { self->updateEpgCacheNowNext(); }
 #endif
 
 	eTimer *my_subtitle_sync_timer;
 	eTimer *my_event_updated_info_timer;
+	eTimer *my_live_reconnect_timer;
+	eTimer *my_live_check_timer;
 #ifdef HAVE_EPG
 	eTimer *my_nownext_timer;
 #endif
+
+	/* Live-Reconnect fuer abbrechende Netzwerk-Streams ohne Laengenangabe
+	 * (oe-mirrors/serviceapp 7599249 + ddcbb83): nach Abbruch bis zu 10x neu
+	 * verbinden, mit Schutz gegen Endlosschleifen bei VOD-Dateien ohne Laenge. */
+	bool m_stopping;
+	bool m_player_started;
+	time_t m_player_start_time;
+	int m_live_reconnects;
+	int m_clean_ends;
+	int m_last_clean_end_ms;
+	bool m_ffmpeg_reconnect;
+	bool m_not_live;
+	bool m_reconnected;
+	bool m_reconnect_subtitle;
+	int m_reconnect_audio_track;
+	int m_reconnect_channel;
+	std::string m_audio_cache_key;
+	int m_cached_audio_track;
+	pts_t m_max_position;
+	void restoreCachedAudioTrack();
+	void saveAudioTrack(int track);
+	bool isLiveStream();
+	bool isNonSeekableLiveStream() const;
+	bool isPermanentPlayerError();
+	void liveReconnect();
+	void checkLiveRestart();
 
 	// iCueSheet: rein lokale Marker-/Resume-Verwaltung, kein Nachbau von
 	// eDVBServicePlays cutlistToCuesheet() (DVB-Hardware-Trickplay-Skip) -
@@ -138,6 +190,8 @@ class eServiceApp: public iPlayableService, public iPauseableService, public iSe
 		cueEntry(const pts_t &where, unsigned int what): where(where), what(what) {}
 	};
 	std::multiset<cueEntry> m_cue_entries;
+	std::set<pts_t> m_chapter_marks;
+	std::set<pts_t> m_file_mark_pts;
 	bool m_cuesheet_changed;
 	int m_cutlist_enabled;
 	bool isLocalFile() const;

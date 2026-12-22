@@ -66,6 +66,14 @@
 /* Variables                     */
 /* ***************************** */
 static unsigned char           Head[] = {0, 0, 0, 1};
+/* ITU-T H.265 PREFIX_SEI_NUT (39): alternative_transfer_characteristics (147)
+ * mit preferred_transfer_characteristics = 18 (ARIB STD-B67 / HLG). */
+static unsigned char           HevcHlgSei[] = {
+    0x00, 0x00, 0x00, 0x01,
+    0x4E, 0x01,
+    0x93, 0x01, 0x12,
+    0x80
+};
 static int                     initialHeader = 1;
 static unsigned int            NalLengthBytes = 1;
 static unsigned char           *CodecData     = NULL; 
@@ -212,6 +220,110 @@ static int HasParameterSets(const uint8_t *data, unsigned int size)
     return 0;
 }
 
+/* Prueft eine PREFIX_SEI_NUT (Typ 39) knapp auf das Muster 93 01
+ * (payloadType 147, payloadSize 1), um doppelte SEI-147-Injektion zu vermeiden. */
+static int SeiNalHasHlg147(const uint8_t *nal, unsigned int len)
+{
+    unsigned int i;
+    if (len < 4 || ((nal[0] >> 1) & 0x3f) != 39)
+    {
+        return 0;
+    }
+    for (i = 2; i + 1 < len; i++)
+    {
+        if (nal[i] == 0x93 && nal[i + 1] == 0x01)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Sucht im Annex-B-Paket die Einfuegeposition vor der ersten VCL-NAL (< 32),
+ * sofern ein Keyframe (NAL 16..21) enthalten ist und noch keine SEI 147 da ist.
+ * Rueckgabe: Byte-Offset ab data[0] oder -1, wenn nichts eingefuegt werden soll. */
+static int AnnexBFindHlgInsertPos(const uint8_t *data, unsigned int size)
+{
+    int hasSei147 = 0;
+    int prevSeiStart = -1;
+    unsigned int i;
+
+    for (i = 0; i + 3 < size; i++)
+    {
+        if (!data[i] && !data[i + 1] && data[i + 2] == 1)
+        {
+            unsigned int scStart = (i > 0 && data[i - 1] == 0) ? (i - 1) : i;
+            unsigned int nalStart = i + 3;
+            int nalType = (data[nalStart] >> 1) & 0x3f;
+
+            if (prevSeiStart >= 0 && scStart > (unsigned int)prevSeiStart)
+            {
+                if (SeiNalHasHlg147(data + prevSeiStart, scStart - (unsigned int)prevSeiStart))
+                {
+                    hasSei147 = 1;
+                }
+                prevSeiStart = -1;
+            }
+
+            if (nalType < 32)
+            {
+                if (nalType >= 16 && nalType <= 21 && !hasSei147)
+                {
+                    return (int)scStart;
+                }
+                return -1;
+            }
+            if (nalType == 39)
+            {
+                prevSeiStart = (int)nalStart;
+            }
+            i = nalStart;
+        }
+    }
+    return -1;
+}
+
+/* Prueft im hvcC-Paket (laengenpraefigiert), ob ein Keyframe ohne vorhandene
+ * SEI 147 vorliegt. */
+static int HvccNeedsHlgSei(const uint8_t *data, unsigned int len, unsigned int nalLenBytes)
+{
+    int hasKey = 0;
+    int hasSei147 = 0;
+    unsigned int pos = 0;
+
+    if (nalLenBytes == 0 || nalLenBytes > 4)
+    {
+        return 0;
+    }
+    while (pos + nalLenBytes < len)
+    {
+        unsigned int packLen = 0;
+        unsigned int i;
+        for (i = 0; i < nalLenBytes; i++, pos++)
+        {
+            packLen = (packLen << 8) | data[pos];
+        }
+        if (packLen > len - pos)
+        {
+            packLen = len - pos;
+        }
+        if (packLen > 0)
+        {
+            int nalType = (data[pos] >> 1) & 0x3f;
+            if (nalType >= 16 && nalType <= 21)
+            {
+                hasKey = 1;
+            }
+            else if (nalType == 39 && SeiNalHasHlg147(data + pos, packLen))
+            {
+                hasSei147 = 1;
+            }
+        }
+        pos += packLen;
+    }
+    return hasKey && !hasSei147;
+}
+
 /* reset() wird vom Command-Thread aufgerufen, waehrend der Demuxer-Thread
  * sich in writeData() befinden kann: hinterlaesst nur eine Anforderung, die
  * naechste writeData() nimmt sie entgegen. */
@@ -310,7 +422,7 @@ static int writeData(void* _call)
     /* Annex B: from a TS container (InfoFlags), with Annex B extradata, or
      * without any extradata and a start code at the start of the packet
      * (raw .hevc, RTSP, AVI and other containers without the TS flag). */
-    ts = (call->InfoFlags & 0x1) &&
+    ts = (call->InfoFlags & WRITER_INFO_TS_CONTAINER) &&
          (call->private_size == 0 || HasStartCode(call->private_data, call->private_size));
     if (ts || HasStartCode(call->private_data, call->private_size) ||
         (call->private_size == 0 && CodecData == NULL && HasStartCode(call->data, call->len)))
@@ -318,6 +430,9 @@ static int writeData(void* _call)
         h265_printf(10, "H265 simple inject method!\n");
         uint32_t FakeStartCode = (call->Version << 8) | PES_VERSION_FAKE_START_CODE;
         const int hisi = HisiAnnexBLayout();
+        int hlgInsertPos = (call->InfoFlags & WRITER_INFO_HLG_SEI)
+            ? AnnexBFindHlgInsertPos(call->data, call->len)
+            : -1;
 
         iov[ic++].iov_base = PesHeader;
 
@@ -337,8 +452,23 @@ static int writeData(void* _call)
         }
         initialHeader = 0;
 
-        iov[ic].iov_base  = call->data;
-        iov[ic++].iov_len = call->len;
+        if (hlgInsertPos >= 0)
+        {
+            if (hlgInsertPos > 0)
+            {
+                iov[ic].iov_base  = call->data;
+                iov[ic++].iov_len = (size_t)hlgInsertPos;
+            }
+            iov[ic].iov_base  = HevcHlgSei;
+            iov[ic++].iov_len = sizeof(HevcHlgSei);
+            iov[ic].iov_base  = call->data + hlgInsertPos;
+            iov[ic++].iov_len = call->len - (size_t)hlgInsertPos;
+        }
+        else
+        {
+            iov[ic].iov_base  = call->data;
+            iov[ic++].iov_len = call->len;
+        }
         
         iov[0].iov_len = hisi
             ? InsertPesHeaderWithDts(PesHeader, -1, MPEG_VIDEO_PES_START_CODE, VideoPts, call->Dts, FakeStartCode)
@@ -379,10 +509,13 @@ static int writeData(void* _call)
 
     if (CodecData != NULL)
     {
+        int needHlgSei = (call->InfoFlags & WRITER_INFO_HLG_SEI)
+            ? HvccNeedsHlgSei(call->data, call->len, NalLengthBytes)
+            : 0;
         uint32_t pos = 0;
         do
         {
-            if (ic + 2 > IOVEC_SIZE)
+            if (ic + (needHlgSei ? 3 : 2) > IOVEC_SIZE)
             {
                 /* the whole access unit or nothing, as in the H.264 writer */
                 h264_err(">> Drop data due to ic overflow\n");
@@ -405,6 +538,14 @@ static int writeData(void* _call)
             if ( pack_len > call->len - pos )
             {
                 pack_len = call->len - pos;
+            }
+
+            if (needHlgSei && pack_len > 0 && ((call->data[pos] >> 1) & 0x3f) < 32)
+            {
+                iov[ic].iov_base  = HevcHlgSei;
+                iov[ic++].iov_len = sizeof(HevcHlgSei);
+                PacketLength     += sizeof(HevcHlgSei);
+                needHlgSei        = 0;
             }
             
             iov[ic].iov_base  = Head;

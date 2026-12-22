@@ -99,28 +99,60 @@ def setServiceAppSettings(settingId, HLSExplorer, autoSelectStream, connectionSp
 def setGstreamerPlayerSettings(settingId, videoSink, audioSink, subtitleEnabled, bufferSize, bufferDuration):
 	return serviceapp.gstplayer_set_setting(settingId, videoSink, audioSink, subtitleEnabled, bufferSize, bufferDuration)
 
-def setExtEplayer3Settings(settingId, aacSwDecoding, dtsSwDecoding, wmaSwDecoding, lpcmInjection, downmix, hlsQualityMode=0, hlsAudioDefaultOnly=False, debugLoggingEnabled=None, pcmAudioExportEnabled=None, liveSyncEnabled=None):
-	# Gleicher Sentinel-Gedanke wie oben. pcmAudioExportEnabled/liveSyncEnabled
-	# koennen in der C-Varargs-Reihenfolge nur mitgegeben werden, wenn alle
-	# vorherigen optionalen Parameter auch mitgegeben wurden - fehlen sie,
-	# werden sie aus dem aktuellen Setting nachgezogen, damit sie nicht
-	# ungewollt auf False fallen.
+def setExtEplayer3Settings(settingId, aacSwDecoding, dtsSwDecoding, wmaSwDecoding, lpcmInjection, downmix, hlsQualityMode=0, hlsAudioDefaultOnly=False, debugLoggingEnabled=None, pcmAudioExportEnabled=None, liveSyncEnabled=None, dtsTranscoding=None, truehdTranscoding=None, aacHeTranscoding=None):
+	# Gleicher Sentinel-Gedanke wie oben: optionale Parameter koennen in der
+	# C-Varargs-Reihenfolge nur bis zum letzten gesetzten Argument uebergeben
+	# werden. Fehlt ein davor liegender Parameter, wird er aus dem aktuellen
+	# Setting nachgezogen, damit er nicht ungewollt auf False/0 zurueckfaellt.
+	opts = [
+		debugLoggingEnabled,
+		pcmAudioExportEnabled,
+		liveSyncEnabled,
+		dtsTranscoding,
+		truehdTranscoding,
+		aacHeTranscoding,
+	]
+	last = -1
+	for idx, val in enumerate(opts):
+		if val is not None:
+			last = idx
 	extra = []
-	if debugLoggingEnabled is not None:
-		extra.append(debugLoggingEnabled)
-		if pcmAudioExportEnabled is not None:
-			extra.append(pcmAudioExportEnabled)
-			if liveSyncEnabled is not None:
-				extra.append(liveSyncEnabled)
-	elif pcmAudioExportEnabled is not None:
-		from Components.config import config
-		try:
-			dl = config.plugins.serviceapp.debug_logging.value
-		except Exception:
-			dl = False
-		extra.extend([dl, pcmAudioExportEnabled])
-		if liveSyncEnabled is not None:
-			extra.append(liveSyncEnabled)
+	if last >= 0:
+		key = {
+			OPTIONS_SERVICEMP3: "servicemp3",
+			OPTIONS_SERVICEEXTEPLAYER3: "serviceexteplayer3",
+		}.get(settingId)
+
+		def _cur_global(name, fallback):
+			try:
+				from Components.config import config
+				return getattr(config.plugins.serviceapp, name).value
+			except Exception:
+				return fallback
+
+		def _cur_ext3(name, fallback):
+			if not key:
+				return fallback
+			try:
+				from Components.config import config
+				return getattr(config.plugins.serviceapp.exteplayer3[key], name).value
+			except Exception:
+				return fallback
+
+		def _cur_xcode_mode(name):
+			val = _cur_ext3(name, "no")
+			return {"ac3": 1, "eac3": 2}.get(val, 0)
+
+		fallbacks = [
+			lambda: _cur_global("debug_logging", False),
+			lambda: _cur_ext3("pcm_audio_export", False),
+			lambda: _cur_ext3("live_sync", False),
+			lambda: _cur_xcode_mode("dts_transcoding"),
+			lambda: _cur_xcode_mode("truehd_transcoding"),
+			lambda: _cur_ext3("aac_he_transcoding", "no") == "aaclc",
+		]
+		for idx in range(last + 1):
+			extra.append(opts[idx] if opts[idx] is not None else fallbacks[idx]())
 
 	return serviceapp.exteplayer3_set_setting(settingId, aacSwDecoding, dtsSwDecoding, wmaSwDecoding, lpcmInjection, downmix, hlsQualityMode, hlsAudioDefaultOnly, *extra)
 

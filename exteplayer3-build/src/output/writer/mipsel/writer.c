@@ -106,7 +106,7 @@ ssize_t WriteWithRetry(Context_t *context, int pipefd, int fd, void *pDVBMtx, co
     int maxFd = pipefd > fd ? pipefd : fd;
     struct timeval tv;
 
-    while(size > 0 && 0 == PlaybackDieNow(0) && !context->playback->isSeeking)
+    while(size > 0 && 0 == PlaybackDieNow(0) && !context->playback->isSeeking && !LinuxDvbAudioWriteQuiescing(fd))
     {
         FD_ZERO(&rfds);
         FD_ZERO(&wfds);
@@ -152,7 +152,14 @@ ssize_t WriteWithRetry(Context_t *context, int pipefd, int fd, void *pDVBMtx, co
         
         if(FD_ISSET(fd, &wfds))
         {
+            if (!LinuxDvbAudioWriteTryEnter(fd))
+            {
+                return 0;
+            }
             ret = write(fd, buf, size);
+            int saved_errno = errno;
+            LinuxDvbAudioWriteLeave(fd);
+            errno = saved_errno;
             if (ret < 0)
             {
                 if (errno == EINTR || errno == EAGAIN)

@@ -71,6 +71,7 @@ Number, Style, Name,, MarginL, MarginR, MarginV, Effect,, Text
 static pthread_mutex_t mutex;
 static int isSubtitleOpened = 0;
 static SubWriter_t *g_subWriter;
+static int forcedOnly = 0;
 
 /* ***************************** */
 /* Prototypes                    */
@@ -98,6 +99,16 @@ static void releaseMutex(int line)
 /* ***************************** */
 /* Functions                     */
 /* ***************************** */
+
+void subtitle_forced_only_set(int on)
+{
+    __atomic_store_n(&forcedOnly, on ? 1 : 0, __ATOMIC_RELAXED);
+}
+
+int subtitle_forced_only_get(void)
+{
+    return __atomic_load_n(&forcedOnly, __ATOMIC_RELAXED);
+}
 
 static char * ass_get_text(char *str)
 {
@@ -447,6 +458,33 @@ static int Write(void *_context, void *data)
     else if (!strncmp("S_TEXT/MOV", Encoding, 10))
         subCodecId = SUBTITLE_CODEC_ID_MOV_TEXT;
 
+    int pictureFilter = 0;
+    if (__atomic_load_n(&forcedOnly, __ATOMIC_RELAXED))
+    {
+        int unforcedTrack = 1;
+
+        if (subCodecId != SUBTITLE_CODEC_ID_PGS)
+        {
+            TrackDescription_t *track = NULL;
+            context->manager->subtitle->Command(context, MANAGER_GET_TRACK_DESC, &track);
+            unforcedTrack = !(track && track->is_forced);
+            if (track)
+            {
+                free(track->Name);
+                free(track->Encoding);
+                free(track);
+            }
+        }
+        pictureFilter = unforcedTrack;
+        if (unforcedTrack && subCodecId != SUBTITLE_CODEC_ID_PGS && subCodecId != SUBTITLE_CODEC_ID_DVB &&
+            subCodecId != SUBTITLE_CODEC_ID_XSUB)
+        {
+            subtitle_printf(20, "forced only: cue of track %d dropped\n", (int)out->trackId);
+            free(Encoding);
+            return cERR_SUBTITLE_NO_ERROR;
+        }
+    }
+
     switch (subCodecId)
     {
         case SUBTITLE_CODEC_ID_SUBRIP:
@@ -487,6 +525,7 @@ static int Write(void *_context, void *data)
 
             subPacket.width = out->width;
             subPacket.height = out->height;
+            subPacket.forcedOnly = pictureFilter;
             g_subWriter->write(&subPacket);
         }
         break;

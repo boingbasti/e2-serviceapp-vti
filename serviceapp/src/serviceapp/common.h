@@ -65,6 +65,20 @@ int convertToUTF8(const std::string &input_string, std::string &output_string);
 #endif
 HeaderMap getHeaders(const std::string& url);
 
+struct CencKeys
+{
+    std::string key;
+    std::string video_key;
+    std::string audio_key;
+    bool empty() const { return key.empty() && video_key.empty() && audio_key.empty(); }
+};
+
+bool isValidHexKey32(const std::string &value);
+bool isSensitiveParamName(const std::string &name);
+std::string redactUrlForLog(const std::string &url);
+CencKeys extractCencKeys(const HeaderMap &headers);
+HeaderMap filterHttpHeaders(const HeaderMap &headers);
+
 #include <pthread.h>
 class eTimer;
 inline void initTimerMutex(eTimer *timer) {

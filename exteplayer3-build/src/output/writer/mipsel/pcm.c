@@ -251,7 +251,11 @@ static int32_t writeData(void *_call)
     }
 
     while (size > 0)
-    {        
+    {
+        if (PlaybackDieNow(0))
+        {
+            return 0;
+        }
         uint32_t cpSize = (fixed_buffersize - fixed_bufferfilled);
         if(cpSize > size)
         {

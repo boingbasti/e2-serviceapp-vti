@@ -41,26 +41,24 @@ class eServiceAppRecord: public iRecordableService
 	bool m_has_event_slot;
 	bool m_userRequestedStop;
 
+	// Neuer Versuch, wenn ffmpeg endet, bevor ein Byte aufgezeichnet wurde.
+	eTimer *m_retryTimer;
+	int m_retryCount;
+	bool m_retryPending;
+
+	int launchFfmpeg();
+	bool recordFileIsEmpty();
+	bool recordTargetFailed();
+	bool showFailedPopup(bool empty);
+	bool scheduleRetry();
+	void retryLaunch();
+	static void s_retryLaunch(eServiceAppRecord *self) { self->retryLaunch(); }
 	void appClosed(int retval);
 	void writeMetaFile(long long length, long long filesize);
 
 public:
 	eServiceAppRecord(const eServiceReference &ref);
 	virtual ~eServiceAppRecord();
-
-	// eNavigation::recordService() ruft record() fuer dieselbe laufende
-	// Aufnahme mehrfach auf (u.a. fuer Sanity-Check-Probeaufrufe VOR dem
-	// eigentlichen Start), erwartet dabei aber ein stabiles, wiederverwend-
-	// bares Objekt pro eServiceReference - so wie es eine native DVB-Auf-
-	// nahme (ein Tuner/Recorder pro Kanal) architektonisch von selbst waere.
-	// Ohne diese Wiederverwendung erzeugte jeder record()-Aufruf ein eigenes,
-	// nie bei eNavigation registriertes Objekt; wurde spaeter versucht, EIN
-	// SOLCHES nie registriertes Objekt zu stoppen, fand eNavigation es in
-	// keiner seiner internen Aufnahme-Listen und stuerzte mit "try to stop
-	// non running recording!!" ab (reproduzierbar in Crashlogs vom
-	// 2026-09-04). getOrCreate() haelt daher pro eServiceReference genau ein
-	// Objekt vor; der Destruktor meldet sich beim Beenden wieder ab.
-	static eServiceAppRecord *getOrCreate(const eServiceReference &ref);
 
 	RESULT connectEvent(const SigC::Slot2<void,iRecordableService*,int> &event, ePtr<eConnection> &connection);
 	RESULT getError(int &error) { error = m_error; return 0; }

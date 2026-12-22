@@ -69,6 +69,10 @@ typedef struct Track_s {
      * AVCodec is than used for softdecoding and stream will be injected as PCM */
     int                   inject_as_pcm;
     int                   inject_raw_pcm;
+    /* Not 0: track is decoded and re-encoded before output (1: AC-3, 2: AAC-LC,
+     * 4: E-AC-3). Encoding keeps the original codec, MANAGER_GETENCODING returns
+     * the target codec for the DVB writer. */
+    int                   transcode;
 
     int                   pending;
 

@@ -43,4 +43,13 @@ typedef struct _VLCDEC
 	
 } VLCDEC;
 
+/* diagnostics of the converter: off, the caller sees the error return
+ * (define FLV2MPEG4_DEBUG to print them) */
+#ifdef FLV2MPEG4_DEBUG
+#include <stdio.h>
+#define flv_log(...) fprintf(stderr, __VA_ARGS__)
+#else
+#define flv_log(...) ((void)0)
+#endif
+
 #endif // TYPE_H

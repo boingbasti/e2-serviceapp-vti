@@ -9,6 +9,7 @@
 
 
 #include "cJSON/cJSON.h"
+#include "common.h"
 #include "myconsole.h"
 #include "subtitles/subtitles.h"
 
@@ -66,8 +67,15 @@ struct PlayerMessage
 		videoProgressiveChanged,
 		videoFramerateChanged,
 		subtitleAvailable,
+		subtitleFlush,
 		radioTextAvailable,
 		audioTrackChanged,
+		audioTracksChanged,
+		subtitleTracksChanged,
+		chaptersChanged,
+		coverAvailable,
+		windStart,
+		windEnd,
 	};
 };
 
@@ -104,6 +112,15 @@ struct errorMessage
 };
 
 
+struct chapterEntry
+{
+	int64_t start_ms;
+	int64_t end_ms;
+	std::string title;
+	chapterEntry(): start_ms(0), end_ms(0) {}
+};
+
+
 class iPlayerSend
 {
 public:
@@ -111,15 +128,19 @@ public:
 	virtual int sendForceStop() { return -1;}
 	virtual int sendPause(){ return -1;}
 	virtual int sendResume(){ return -1;}
+	virtual int sendFastForward(int speed){ (void)speed; return -1;}
 	virtual int sendUpdateLength(){ return -1;}
 	virtual int sendUpdatePosition(){ return -1;}
 	virtual int sendUpdateAudioTracksList(){ return -1;}
 	virtual int sendUpdateAudioTrackCurrent(){ return -1;}
 	virtual int sendAudioSelectTrack(int trackId){ return -1;}
+	virtual int sendAudioChannel(int channel){ return -1;}
 	virtual int sendUpdateSubtitleTracksList(){ return -1;}
 	virtual int sendUpdateSubtitleTrackCurrent(){ return -1;}
 	virtual int sendSubtitleSelectTrack(int trackId){ return -1;}
+	virtual int sendSubtitleForcedOnly(bool on){ return -1;}
 	virtual int sendSeekTo(int seconds){ return -1;}
+	virtual int sendSeekToMs(int mseconds){ return sendSeekTo(mseconds / 1000);}
 	virtual int sendSeekRelative(int seconds){ return -1;}
 };
 
@@ -138,13 +159,18 @@ public:
 	virtual void recvAudioTracksList(int status, std::vector<audioStream>&){};
 	virtual void recvAudioTrackCurrent(int status, audioStream&){}; 
 	virtual void recvAudioTrackSelected(int status, int trackId){};
+	virtual void recvAudioChannel(int status, int channel){};
 	virtual void recvSubtitleTracksList(int status, std::vector<subtitleStream>&){};
 	virtual void recvSubtitleTrackCurrent(int status, subtitleStream&){}; 
 	virtual void recvSubtitleTrackSelected(int status, int trackId){};
 	virtual void recvSubtitleMessage(subtitleMessage&){};
+	virtual void recvSubtitleFlush(){};
 	virtual void recvVideoTrackCurrent(int status, videoStream&){};
 	virtual void recvErrorMessage(errorMessage&){};
 	virtual void recvMetadata(const std::string &radiotext, const std::string &title, const std::string &artist){};
+	virtual void recvChapters(std::vector<chapterEntry>&){};
+	virtual void recvCover(const std::string& file){};
+	virtual void recvWindEnd(int direction){ (void)direction; };
 };
 
 
@@ -155,6 +181,10 @@ class BasePlayer: public iPlayerSend, public iPlayerCallback
 protected:
 	std::string mPath;
 	std::map<std::string, std::string> mHeaders;
+	CencKeys mCencKeys;
+	bool mCanForcedOnly;
+	bool mCanSelectChannel;
+	bool mCanWind;
 	
 	void recvStarted(int status){pCallback->recvStarted(status);};
 	void recvStopped(int status){pCallback->recvStopped(status);};
@@ -165,7 +195,9 @@ protected:
 	void recvAudioTracksList(int status, std::vector<audioStream>& streams){pCallback->recvAudioTracksList(status, streams);};
 	void recvAudioTrackCurrent(int status, audioStream& stream){pCallback->recvAudioTrackCurrent(status, stream);};
 	void recvAudioTrackSelected(int status, int trackId){pCallback->recvAudioTrackSelected(status, trackId);};
+	void recvAudioChannel(int status, int channel){pCallback->recvAudioChannel(status, channel);};
 	void recvSubtitleMessage(subtitleMessage& sub){pCallback->recvSubtitleMessage(sub);};
+	void recvSubtitleFlush(){pCallback->recvSubtitleFlush();};
 	void recvSubtitleTracksList(int status, std::vector<subtitleStream>& streams){pCallback->recvSubtitleTracksList(status, streams);};
 	void recvSubtitleTrackCurrent(int status, subtitleStream& stream){pCallback->recvSubtitleTrackCurrent(status, stream);};
 	void recvSubtitleTrackSelected(int status, int trackId){pCallback->recvSubtitleTrackSelected(status, trackId);};
@@ -174,15 +206,24 @@ protected:
 	void recvSeekRelative(int status, int seconds){pCallback->recvSeekRelative(status, seconds);};
 	void recvErrorMessage(errorMessage& message){pCallback->recvErrorMessage(message);};
 	void recvMetadata(const std::string &radiotext, const std::string &title, const std::string &artist){pCallback->recvMetadata(radiotext, title, artist);};
+	void recvChapters(std::vector<chapterEntry>& chapters){pCallback->recvChapters(chapters);};
+	void recvCover(const std::string& file){pCallback->recvCover(file);};
+	void recvWindEnd(int direction){pCallback->recvWindEnd(direction);};
 public:
+	BasePlayer(): pCallback(NULL), mCanForcedOnly(false), mCanSelectChannel(false), mCanWind(false) {}
 	virtual ~BasePlayer(){}
 
 	void setCallback(iPlayerCallback *cb){pCallback = cb;}
 	void setPath(const std::string& path){mPath = path;}
 	void setHttpHeaders(const std::map<std::string, std::string>& headers){mHeaders = headers;}
+	void setCencKeys(const CencKeys& keys){mCencKeys = keys;}
+	bool canForcedOnly() const {return mCanForcedOnly;}
+	bool canSelectChannel() const {return mCanSelectChannel;}
+	bool canWind() const {return mCanWind;}
 
 	virtual int start(eMainloop *context) = 0;
 	virtual bool processRunning() { return false; }
+	virtual void setLiveStream(bool live) { (void)live; }
 	virtual const char *getBackendName() { return "unknown"; }
 
 };
@@ -191,6 +232,9 @@ public:
 class PlayerBackend: public iPlayerCallback
 {
 	int mPositionInMs, mLengthInMs;
+	bool mLengthKnown;
+	int mExitCode;
+	int mAudioChannel;
 	bool playbackStarted;
 	bool m_stopping;
 
@@ -204,6 +248,7 @@ class PlayerBackend: public iPlayerCallback
 	std::vector<audioStream> mAudioStreams;
 	std::vector<subtitleStream> mSubtitleStreams;
 	std::queue<subtitleMessage> mSubtitles;
+	std::vector<chapterEntry> mChapters;
 
 	std::string mRadioText, mMetaTitle, mMetaArtist;
 
@@ -218,25 +263,48 @@ class PlayerBackend: public iPlayerCallback
 	void recvStopped(int status);
 	void recvPaused(int status);
 	void recvResumed(int status);
-	void recvLength(int status, int mseconds){ if (!status) mLengthInMs = mseconds; }
+	void recvLength(int status, int mseconds)
+	{
+		if (!status)
+		{
+			mLengthInMs = mseconds;
+			mLengthKnown = true;
+		}
+	}
 	void recvPosition(int status, int mseconds){ if (!status) mPositionInMs = mseconds; }
 	void recvAudioTracksList(int status, std::vector<audioStream>& streams);
 	void recvAudioTrackCurrent(int status, audioStream& stream);
 	void recvAudioTrackSelected(int status, int trackId);
+	void recvAudioChannel(int status, int channel)
+	{
+		if (!status && channel >= 0 && channel <= 2)
+			mAudioChannel = channel;
+	}
 	void recvSubtitleTracksList(int status, std::vector<subtitleStream>& streams);
 	void recvSubtitleTrackCurrent(int status, subtitleStream& stream);
 	void recvSubtitleTrackSelected(int status, int trackId);
 	void recvVideoTrackCurrent(int status, videoStream& stream);
 	void recvSeekTo(int status, int seconds){eDebug("PlayerBackend::recvSeekTo %ds", seconds);}
 	void recvSeekRelative(int status, int seconds){eDebug("PlayerBackend::recvSeekRelative %ds", seconds);}
-	void recvErrorMessage(errorMessage& message){pErrorMessage = new errorMessage(message);};
+	void recvErrorMessage(errorMessage& message)
+	{
+		delete pErrorMessage;
+		pErrorMessage = new errorMessage(message);
+	}
 	void recvSubtitleMessage(subtitleMessage& sub);
+	void recvSubtitleFlush();
 	void recvMetadata(const std::string &radiotext, const std::string &title, const std::string &artist);
+	void recvChapters(std::vector<chapterEntry>& chapters);
+	void recvCover(const std::string& file);
+	void recvWindEnd(int direction);
 
 public:
 	PlayerBackend(BasePlayer* extplayer):
 		mPositionInMs(0),
 		mLengthInMs(0),
+		mLengthKnown(false),
+		mExitCode(0),
+		mAudioChannel(1),
 		playbackStarted(false),
 		m_stopping(false),
 		pPlayer(extplayer),
@@ -251,39 +319,55 @@ public:
 	}
 	~PlayerBackend()
 	{
-		if (pErrorMessage != NULL)
-			delete pErrorMessage;
-		if (pCurrentVideo != NULL)
-			delete pCurrentVideo;
-		if (pCurrentAudio != NULL)
-			delete pCurrentAudio;
-		if (pCurrentSubtitle != NULL)
-			delete pCurrentSubtitle;
 		stop();
 		if (myTimer) {
 			myTimer->stop();
 			myTimer->Release();
 			myTimer = NULL;
 		}
+		delete pErrorMessage;
+		pErrorMessage = NULL;
+		delete pCurrentVideo;
+		pCurrentVideo = NULL;
+		delete pCurrentAudio;
+		pCurrentAudio = NULL;
+		delete pCurrentSubtitle;
+		pCurrentSubtitle = NULL;
 	}
 	int start(const std::string& path, const std::map<std::string,std::string>& headers);
+	void setCencKeys(const CencKeys& keys){ if (pPlayer) pPlayer->setCencKeys(keys); }
 	int stop();
 	int pause();
 	int resume();
+	int fastForward(int speed);
+	bool canWind() const { return pPlayer && pPlayer->canWind(); }
 	int seekTo(int seconds);
+	int seekToMs(int mseconds);
 	int seekRelative(int seconds);
 	int getLength(int& mseconds);
+	int lengthMs() const { return mLengthInMs; }
+	bool hasReportedLength() const { return mLengthKnown; }
+	int exitCode() const { return mExitCode; }
+	int audioTrackCount() const { return mAudioStreams.size(); }
+	bool hasCurrentAudio() const { return pCurrentAudio != NULL; }
+	int subtitleTrackCount() const { return mSubtitleStreams.size(); }
 	int getPlayPosition(int& mseconds);
 	int getErrorMessage(errorMessage& error);
 	int getSubtitles(std::queue<subtitleMessage>&);
 	void getRadioText(std::string &radiotext, std::string &title, std::string &artist) { radiotext = mRadioText; title = mMetaTitle; artist = mMetaArtist; }
+	void getChapters(std::vector<chapterEntry>& chapters) const { chapters = mChapters; }
 	int audioGetNumberOfTracks(int timeout=0);
 	int audioSelectTrack(int trackId);
 	int audioGetTrackInfo(audioStream& trackInfo, int trackId);
 	int audioGetCurrentTrackInfo(audioStream& trackInfo);
 	int audioGetCurrentTrackNum();
+	bool canSelectAudioChannel() const { return pPlayer->canSelectChannel(); }
+	int audioGetChannel() const { return mAudioChannel; }
+	int audioSelectChannel(int channel);
 	int subtitleGetNumberOfTracks(int timeout=0);
 	int subtitleSelectTrack(int trackId);
+	bool canSubtitleForcedOnly() const { return pPlayer->canForcedOnly(); }
+	int subtitleForcedOnly(bool on) { return pPlayer->sendSubtitleForcedOnly(on); }
 	int subtitleGetTrackInfo(subtitleStream& trackInfo, int trackId);
 	int subtitleGetCurrentTrackNum();
 	int videoGetTrackInfo(videoStream& trackInfo, int trackId);

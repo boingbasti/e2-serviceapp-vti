@@ -133,27 +133,50 @@ int M3U8VariantsExplorer::parseMediaAttributes(const char *attributes, M3U8Audio
 
 std::string M3U8VariantsExplorer::resolveUrl(const std::string& base, const std::string& ref)
 {
-    if (ref.substr(0, 4) == "http")
+    if (ref.compare(0, 7, "http://") == 0 || ref.compare(0, 8, "https://") == 0)
         return ref;
-    // Protokoll-relative URL (//host/path, gueltiger RFC-3986-Referenztyp):
-    // Schema von base uebernehmen, Rest (Host+Pfad) kommt bereits aus ref.
-    if (ref.substr(0, 2) == "//")
-    {
-        Url purl(base);
-        return purl.proto() + ":" + ref;
-    }
-    // Absoluter Pfad: nur Origin (scheme://host) voranstellen
+    size_t schemeEnd = base.find("://");
+    if (schemeEnd == std::string::npos)
+        return ref;
+    // Protokoll-relative URL (//host/path, gueltiger RFC-3986-Referenztyp)
+    if (ref.compare(0, 2, "//") == 0)
+        return base.substr(0, schemeEnd + 1) + ref;
+    size_t pathStart = base.find('/', schemeEnd + 3);
+    std::string origin = base.substr(0, pathStart);
+    std::string path;
     if (!ref.empty() && ref[0] == '/')
+        path = ref;
+    else
     {
-        Url purl(base);
-        std::string origin = purl.proto() + "://" + purl.host();
-        int port = purl.port();
-        if (port != -1 && port != 80 && port != 443)
-            origin += ":" + std::to_string(port);
-        return origin + ref;
+        std::string basePath = (pathStart == std::string::npos) ? "/" : base.substr(pathStart);
+        basePath = basePath.substr(0, basePath.find_first_of("?#"));
+        path = basePath.substr(0, basePath.rfind('/') + 1) + ref;
     }
-    // Relativer Pfad: Basisverzeichnis voranstellen
-    return base.substr(0, base.rfind('/') + 1) + ref;
+    size_t queryStart = path.find_first_of("?#");
+    std::string query = (queryStart == std::string::npos) ? "" : path.substr(queryStart);
+    path = path.substr(0, queryStart);
+
+    std::vector<std::string> segments;
+    std::istringstream parts(path.empty() ? "" : path.substr(1));
+    std::string part;
+    bool directory = path.size() > 1 && path[path.size() - 1] == '/';
+    while (std::getline(parts, part, '/'))
+    {
+        directory = (part == "." || part == "..");
+        if (part == "..")
+        {
+            if (!segments.empty())
+                segments.pop_back();
+        }
+        else if (part != ".")
+            segments.push_back(part);
+    }
+    std::string resolved;
+    for (size_t i = 0; i < segments.size(); i++)
+        resolved += "/" + segments[i];
+    if (directory || resolved.empty())
+        resolved += "/";
+    return origin + resolved + query;
 }
 
 
@@ -268,7 +291,7 @@ int M3U8VariantsExplorer::getVariantsFromMasterUrl(const std::string& url, Heade
 
     int result = readLine(ssl, sd, &lineBuffer, &bufferSize);
     fprintf(stderr, "[%s] Response[%d](size=%d): %s\n", __func__, lines++, result, lineBuffer);
-    result = sscanf(lineBuffer, "%99s %d %99s", protocol, &statusCode, statusMessage);
+    result = sscanf(lineBuffer, "%63s %d %63s", protocol, &statusCode, statusMessage);
     M3ULOG("HTTP status: %d", statusCode);
     if (result != 3 || (statusCode != 200 && statusCode != 302))
     {
@@ -383,13 +406,16 @@ int M3U8VariantsExplorer::getVariantsFromMasterUrl(const std::string& url, Heade
                 {
                     m3u8StreamInfoParsing = true;
                     std::string parsed(lineBuffer);
-                    parseStreamInfoAttributes(parsed.substr(strlen(M3U8_STREAM_INFO) + 1).c_str(), m3u8StreamInfo);
+                    size_t prefixLen = strlen(M3U8_STREAM_INFO) + 1;
+                    parseStreamInfoAttributes(parsed.size() > prefixLen ? parsed.substr(prefixLen).c_str() : "", m3u8StreamInfo);
                 }
                 else if (!strncmp(lineBuffer, M3U8_MEDIA, strlen(M3U8_MEDIA)))
                 {
                     M3U8AudioTrack track;
                     std::string parsed(lineBuffer);
-                    if (parseMediaAttributes(parsed.substr(strlen(M3U8_MEDIA) + 1).c_str(), track) == 0)
+                    size_t prefixLen = strlen(M3U8_MEDIA) + 1;
+                    if (parsed.size() > prefixLen
+                            && parseMediaAttributes(parsed.substr(prefixLen).c_str(), track) == 0)
                         audioTracks.push_back(track);
                 }
                 else

@@ -46,6 +46,7 @@
 #include <signal.h>
 
 #include <libavutil/avutil.h>
+#include <libavutil/audio_fifo.h>
 #include <libavutil/time.h>
 #include <libavformat/avformat.h>
 #include <libswresample/swresample.h>
@@ -161,6 +162,259 @@ static int32_t restart_audio_resampling = 0;
 
 static int64_t g_seek_target_seconds = 0;
 static bool g_do_seek_target_seconds = false;
+#ifdef HAVE_KEYFRAME_TRICK
+/* Keyframe-Trick-Play (portiert aus skyjet18/exteplayer3 609abeb + 935cd02,
+ * ohne clock_gettime() wegen Time64-ABI auf VTi 15: nutzt av_gettime_relative()). */
+static bool seekWaitVideoKey = false;
+static int64_t seekVideoKeyPts = INVALID_PTS_VALUE;
+static int32_t seekVideoSkipped = 0;
+
+#define TRICK_STEP_90K 27000
+static int32_t trickSpeed = 0;              /* >1 forwards, <0 backwards, 0 off */
+static bool trickStep = false;              /* the seek to the next keyframe is due */
+static int64_t trickAnchorPts = INVALID_PTS_VALUE;  /* stream PTS at the start */
+static int64_t trickBasePts = INVALID_PTS_VALUE;    /* output PTS at the start */
+static int64_t trickOutPts = INVALID_PTS_VALUE;     /* output PTS of the last keyframe */
+static int64_t trickKeyPts = INVALID_PTS_VALUE;     /* stream PTS of the last keyframe */
+static int64_t trickDueUs = 0;              /* the last keyframe is on screen then (monotonic us) */
+static int64_t trickStartUs = 0;            /* trick start time (monotonic us) */
+static int32_t trickMiss = 0;               /* the step is doubled so often (a GOP longer than it) */
+static int32_t trickMissRun = 0;            /* seeks in a row that found no keyframe beyond the last one */
+static int64_t trickReadOnPts = INVALID_PTS_VALUE;  /* forwards: keyframes before it are read over */
+static int64_t trickKeyPos = -1;            /* byte position of the last keyframe */
+static bool trickUseBytes = false;          /* MPEG-TS/PS: steps by bytes, see the seek */
+static bool trickFirst = false;
+static bool trickSought = false;
+static int trickCmdWaiting = 0;
+static bool trickHold = false;
+static int64_t trickHoldUs = 0;
+#define TRICK_FAKE_SHORT_US (10 * AV_TIME_BASE)
+static bool trickHttp = false;              /* progressive http(s): the steps are checked */
+static int64_t trickCheckUs = AV_NOPTS_VALUE;   /* the target of the step to check, from the start */
+static int64_t trickCheckKeyUs = AV_NOPTS_VALUE; /* the keyframe it went from, none: not known */
+static int64_t trickKeyPosPts = INVALID_PTS_VALUE;
+
+static inline int64_t trick_pts_diff(int64_t a, int64_t b)
+{
+    const int64_t wrap = INT64_C(1) << 33;
+    return (int64_t)(((uint64_t)a - (uint64_t)b + (wrap / 2)) & (wrap - 1)) - (wrap / 2);
+}
+
+#define READ_KEY_MAX 256
+static int64_t readKeyPts[READ_KEY_MAX];
+static int64_t readKeyPos[READ_KEY_MAX];
+static int readKeyCount = 0;
+static int readKeyNext = 0;
+
+static void read_key_add(int64_t pts, int64_t pos)
+{
+    readKeyPts[readKeyNext] = pts;
+    readKeyPos[readKeyNext] = pos;
+    readKeyNext = (readKeyNext + 1) % READ_KEY_MAX;
+    if (readKeyCount < READ_KEY_MAX)
+        readKeyCount++;
+}
+
+/* the last keyframe read at or before pts (at most 60 s before it), its
+ * byte position; -1: none */
+static int64_t read_key_find(int64_t pts, int64_t *keyPts)
+{
+    int64_t best = -1, bestDiff = 60 * 90000LL + 1;
+    int i;
+    for (i = 0; i < readKeyCount; i++)
+    {
+        int64_t diff = trick_pts_diff(pts, readKeyPts[i]);
+        if (diff >= 0 && diff < bestDiff)
+        {
+            bestDiff = diff;
+            best = readKeyPos[i];
+            *keyPts = readKeyPts[i];
+        }
+    }
+    return best;
+}
+
+static int64_t trickCheckStepUs = 0;        /* its length, signed */
+static bool trickUnwindable = false;
+void (*ffmpeg_trick_lost_cb)(void) = NULL;
+
+#define TRICK_SHOWN_MAX 64
+static pthread_mutex_t trickShownMutex = PTHREAD_MUTEX_INITIALIZER;
+static int64_t trickShownOut[TRICK_SHOWN_MAX];
+static int64_t trickShownKey[TRICK_SHOWN_MAX];
+static int64_t trickShownPos[TRICK_SHOWN_MAX];
+static int trickShownCount = 0;
+static int trickShownNext = 0;
+static int64_t trickShownFirst = INVALID_PTS_VALUE;
+static int64_t trickShownFirstPos = -1;
+static int64_t trickShownFirstPosPts = INVALID_PTS_VALUE;
+
+static void trick_shown_reset(int64_t anchor, int64_t pos, int64_t posPts)
+{
+    pthread_mutex_lock(&trickShownMutex);
+    trickShownCount = trickShownNext = 0;
+    trickShownFirst = anchor;
+    trickShownFirstPos = pos;
+    trickShownFirstPosPts = posPts;
+    pthread_mutex_unlock(&trickShownMutex);
+}
+
+static void trick_shown_add(int64_t out, int64_t key, int64_t pos)
+{
+    pthread_mutex_lock(&trickShownMutex);
+    trickShownOut[trickShownNext] = out;
+    trickShownKey[trickShownNext] = key;
+    trickShownPos[trickShownNext] = pos;
+    trickShownNext = (trickShownNext + 1) % TRICK_SHOWN_MAX;
+    if (trickShownCount < TRICK_SHOWN_MAX)
+        trickShownCount++;
+    pthread_mutex_unlock(&trickShownMutex);
+}
+
+static int64_t trick_shown_key(int64_t screen, int64_t *pos, int64_t *posPts)
+{
+    int64_t key, keyPos, keyPosPts;
+    int i;
+    pthread_mutex_lock(&trickShownMutex);
+    key = trickShownFirst;
+    keyPos = trickShownFirstPos;
+    keyPosPts = trickShownFirstPosPts;
+    for (i = 0; i < trickShownCount; i++)
+    {
+        int idx = (trickShownNext - trickShownCount + i + TRICK_SHOWN_MAX) % TRICK_SHOWN_MAX;
+        if (i == 0 && trickShownCount == TRICK_SHOWN_MAX)
+        {
+            key = keyPosPts = trickShownKey[idx];
+            keyPos = trickShownPos[idx];
+        }
+        if (trick_pts_diff(screen, trickShownOut[idx]) < 0)
+            break;
+        key = keyPosPts = trickShownKey[idx];
+        keyPos = trickShownPos[idx];
+    }
+    pthread_mutex_unlock(&trickShownMutex);
+    if (pos)
+        *pos = keyPos;
+    if (posPts)
+        *posPts = keyPosPts;
+    return key;
+}
+
+/* MPEG-TS and PS: a step can go by bytes */
+static int trick_bytes_ok(const AVFormatContext *in)
+{
+    return in && in->pb && in->iformat && !(in->iformat->flags & AVFMT_NO_BYTE_SEEK) && in->iformat->name &&
+           (!strcmp(in->iformat->name, "mpegts") || !strcmp(in->iformat->name, "mpeg"));
+}
+
+static int url_is_http(const char *url)
+{
+    const char *p;
+    if (!url || strncmp(url, "http", 4) != 0)
+        return 0;
+    p = url + 4;
+    if (*p == 's')
+        p++;
+    return p[0] == ':' && p[1] == '/' && p[2] == '/';
+}
+
+/* a progressive http(s) input: not HLS or DASH, which seek by segments */
+static int trick_http_input(const AVFormatContext *in)
+{
+    return in && in->iformat && in->iformat->name && url_is_http(in->url) &&
+           strcmp(in->iformat->name, "hls") && strcmp(in->iformat->name, "dash");
+}
+
+static int trick_landing(int64_t t_us)
+{
+    int64_t want = trickCheckUs;
+
+    trickCheckUs = AV_NOPTS_VALUE;
+    if (want < TRICK_FAKE_SHORT_US)
+        return 0;
+    if (trickCheckStepUs > 0)
+        return t_us < trickCheckKeyUs - 2 * AV_TIME_BASE || t_us < want - TRICK_FAKE_SHORT_US;
+    return t_us < want + trickCheckStepUs - TRICK_FAKE_SHORT_US;
+}
+#endif
+
+/* Fake-Range-Schutz fuer normale progressive HTTP(S)-Seeks (skyjet18 49725bc):
+ * liefert ein Server trotz 206 Partial Content Daten vor dem angeforderten
+ * Bereich (z.B. ab Minutenanfang), werden Pakete bis zum Ziel-Keyframe
+ * uebersprungen. */
+#define FAKE_RANGE_MIN_TARGET_US (10 * AV_TIME_BASE)
+#define FAKE_RANGE_START_US      (3 * AV_TIME_BASE)
+#define FAKE_RANGE_SHORT_US      (10 * AV_TIME_BASE)
+
+typedef struct
+{
+    int64_t checkUs;
+    int64_t skipUntilUs;
+    int     skipWaitKey;
+} FakeRange_t;
+
+static FakeRange_t fakeRange;
+
+static void fake_range_reset(FakeRange_t *f)
+{
+    f->checkUs = f->skipUntilUs = AV_NOPTS_VALUE;
+    f->skipWaitKey = 0;
+}
+
+static int fake_range_input(const AVFormatContext *av)
+{
+    const char *p;
+    if (!av || !av->url || !av->iformat || !av->iformat->name)
+        return 0;
+    if (strncmp(av->url, "http", 4) != 0)
+        return 0;
+    p = av->url + 4;
+    if (*p == 's')
+        p++;
+    if (p[0] != ':' || p[1] != '/' || p[2] != '/')
+        return 0;
+    return strcmp(av->iformat->name, "hls") && strcmp(av->iformat->name, "dash");
+}
+
+static void fake_range_seek(FakeRange_t *f, int64_t target_us, int checked_input)
+{
+    fake_range_reset(f);
+    if (checked_input && target_us >= FAKE_RANGE_MIN_TARGET_US)
+        f->checkUs = target_us;
+}
+
+static int fake_range_packet(FakeRange_t *f, int64_t t_us,
+                             int have_video, int is_video, int is_key)
+{
+    if (t_us == AV_NOPTS_VALUE)
+        return f->skipUntilUs != AV_NOPTS_VALUE;
+    if (f->checkUs != AV_NOPTS_VALUE)
+    {
+        int fromStart = t_us < FAKE_RANGE_START_US;
+
+        if (fromStart || t_us < f->checkUs - FAKE_RANGE_SHORT_US)
+        {
+            ffmpeg_err("seek to %"PRId64" us landed at %"PRId64" us: the server sent "
+                       "data before the range, reads on to the target%s\n",
+                       f->checkUs, t_us, fromStart ? " from byte 0" : "");
+            f->skipUntilUs = f->checkUs;
+            f->skipWaitKey = 1;
+        }
+        f->checkUs = AV_NOPTS_VALUE;
+        if (fromStart)
+            return 2;
+    }
+    if (f->skipUntilUs == AV_NOPTS_VALUE)
+        return 0;
+    if (t_us < f->skipUntilUs)
+        return 1;
+    if (f->skipWaitKey && have_video && (!is_video || !is_key))
+        return 1;
+    ffmpeg_printf(10, "read on to %"PRId64" us\n", t_us);
+    f->skipUntilUs = AV_NOPTS_VALUE;
+    f->skipWaitKey = 0;
+    return 0;
+}
 static bool g_seek_flush_only = false; /* nur Puffer/Stamp neu, kein Seek, PTS-Zustand bleibt */
 /* Relativer 0-Sekunden-Seek (interner Flush bei Ton-/Untertitelspurwechsel,
  * siehe container_ffmpeg_switch_audio()/container_ffmpeg_switch_subtitle()):
@@ -169,6 +423,7 @@ static bool g_seek_flush_only = false; /* nur Puffer/Stamp neu, kein Seek, PTS-Z
  * Schaetzung einen kleinen, ungewollten Zeitsprung verursachen (vgl. das
  * verwandte Thema bei DASH-Live-Sendern). */
 static bool g_is_zero_seek = false;
+static bool g_seek_after = false;
 static void *g_stamp;
 
 /* HLS-Stream startet mit einem stummen Video-Only-Segment (typisch bei
@@ -264,7 +519,7 @@ static int32_t Write(Write_FN WriteFun, void *context_, void *privateData, int64
 
     if (pts > 0 && pts != INVALID_PTS_VALUE && context && context->playback &&
         context->playback->isPlaying && !context->playback->isSeeking &&
-        !context->playback->isPaused && !context->playback->BackWard)
+        !context->playback->isPaused && !context->playback->isForwarding && !context->playback->BackWard)
     {
         int64_t nowUs = av_gettime();
         if (nowUs - lastThrottleCheckUs >= HLS_LATENCY_THROTTLE_CHECK_INTERVAL_US)
@@ -452,6 +707,25 @@ void opus_software_decoder_set(const int32_t val)
 void stereo_software_decoder_set(const int32_t val)
 {
     stereo_software_decoder = val;
+}
+
+/* Dual mono channel for software-decoded stereo PCM: 0 left, 1 stereo, 2 right. */
+static volatile int32_t pcm_audio_channel = 1;
+
+void pcm_audio_channel_set(const int32_t val)
+{
+    pcm_audio_channel = val;
+}
+
+/* Interleaved S16 stereo: copy left or right channel onto both channels. */
+static void pcm_select_channel(int16_t *samples, int32_t frames, int32_t channel)
+{
+    int32_t from = 0 == channel ? 0 : 1;
+    int32_t i;
+    if (1 == channel || 0 > channel || 2 < channel)
+        return;
+    for (i = 0; i < frames; i++)
+        samples[2 * i + 1 - from] = samples[2 * i + from];
 }
 
 void insert_pcm_as_lpcm_set(const int32_t val)
@@ -708,6 +982,7 @@ static char* Codec2Encoding(int32_t codec_id, int32_t media_type, uint8_t *extra
         return (wma_software_decode || STB_VUPLUS == GetSTBType()) ? "A_IPCM" : "A_WMA/PRO";
     case AV_CODEC_ID_WMALOSSLESS:
         return "A_IPCM";
+    case AV_CODEC_ID_TRUEHD:
     case AV_CODEC_ID_MLP:
         return "A_IPCM";
     case AV_CODEC_ID_RA_144:
@@ -1921,7 +2196,8 @@ static void checkStreamMetadataUpdate(AVFormatContext *avContext)
      * Header-Tags wie "title" sind kein Webradio-Radiotext. */
     for (unsigned int i = 0; i < avContext->nb_streams; i++)
     {
-        if (get_codecpar(avContext->streams[i])->codec_type == AVMEDIA_TYPE_VIDEO)
+        if (get_codecpar(avContext->streams[i])->codec_type == AVMEDIA_TYPE_VIDEO &&
+            !(avContext->streams[i]->disposition & AV_DISPOSITION_ATTACHED_PIC))
             return;
     }
 
@@ -2529,6 +2805,499 @@ static void audio_live_header_channels(int32_t track_id, AVStream *stream, int i
         audio_live_frame(track_id, (int)channels, initial_channels);
 }
 
+/* ************************************************************************ */
+/* Audio transcoding (skyjet18/exteplayer3 v189):                           */
+/* DTS/DTS-HD and TrueHD/MLP to AC-3 or E-AC-3 5.1, HE-AAC to AAC-LC.      */
+/* ************************************************************************ */
+#define AUDIO_XCODE_AC3 1
+#define AUDIO_XCODE_AAC 2
+#define AUDIO_XCODE_EAC3 4
+#define AUDIO_XCODE_EAC3_BITRATE 768000
+#define HAVE_AUDIO_XCODE (LIBAVCODEC_VERSION_MAJOR >= 58)
+#define AUDIO_XCODE_MAX_DRIFT (200 * 90)
+#define AUDIO_XCODE_PTS_WRAP (INT64_C(1) << 33)
+
+static inline int64_t audio_xcode_pts_abs(int64_t value)
+{
+    return value < 0 ? -value : value;
+}
+
+static inline int64_t audio_xcode_pts_diff(int64_t a, int64_t b)
+{
+    return (int64_t)(((uint64_t)a - (uint64_t)b + AUDIO_XCODE_PTS_WRAP / 2) &
+                     (AUDIO_XCODE_PTS_WRAP - 1)) - AUDIO_XCODE_PTS_WRAP / 2;
+}
+
+/* per codec: 0 off, 1 to AC-3, 2 to E-AC-3 */
+static int32_t dts_ac3_transcode = 0;
+static int32_t truehd_ac3_transcode = 0;
+static int32_t aac_he_transcode = 0;
+
+void aac_he_transcoder_set(const int32_t val)
+{
+    aac_he_transcode = val;
+}
+
+void dts_ac3_transcoder_set(const int32_t val)
+{
+    dts_ac3_transcode = val;
+}
+
+void truehd_ac3_transcoder_set(const int32_t val)
+{
+    truehd_ac3_transcode = val;
+}
+
+/* Bitmask of encoders available in the linked FFmpeg */
+int32_t audio_transcode_caps(void)
+{
+#if HAVE_AUDIO_XCODE
+    return (avcodec_find_encoder(AV_CODEC_ID_AC3) ? AUDIO_XCODE_AC3 : 0) |
+           (avcodec_find_encoder(AV_CODEC_ID_AAC) ? AUDIO_XCODE_AAC : 0) |
+           (avcodec_find_encoder(AV_CODEC_ID_EAC3) ? AUDIO_XCODE_EAC3 : 0);
+#else
+    return 0;
+#endif
+}
+
+typedef struct
+{
+    AVCodecContext *encoder;
+    SwrContext *swr;
+    AVAudioFifo *fifo;
+    AVPacket *packet;
+    const void *stream;
+    int target;
+    int in_channels;
+    int in_rate;
+    int in_format;
+    int out_channels;
+    int failed;
+    int64_t base_pts;
+    int64_t sent;
+    uint8_t *adts;
+    unsigned int adts_size;
+} AudioTranscoder_t;
+
+static int AudioTranscoderIsHEAAC(AVStream *stream)
+{
+    const int profile = get_codecpar(stream)->profile;
+
+#ifdef AV_PROFILE_AAC_HE
+    if (profile == AV_PROFILE_AAC_HE || profile == AV_PROFILE_AAC_HE_V2 || profile == AV_PROFILE_MPEG2_AAC_HE)
+#else
+    if (profile == FF_PROFILE_AAC_HE || profile == FF_PROFILE_AAC_HE_V2 || profile == FF_PROFILE_MPEG2_AAC_HE)
+#endif
+        return 1;
+
+    if (get_codecpar(stream)->codec_id == AV_CODEC_ID_AAC && get_codecpar(stream)->extradata_size >= 2)
+    {
+        MPEG4AudioConfig m4ac;
+        memset(&m4ac, 0, sizeof(m4ac));
+        if (avpriv_mpeg4audio_get_config(&m4ac, get_codecpar(stream)->extradata,
+                                         get_codecpar(stream)->extradata_size * 8, 1) >= 0)
+            return m4ac.sbr == 1 || m4ac.ps == 1;
+    }
+    return 0;
+}
+
+static int AudioTranscoderTarget(AVStream *stream, const char *encoding)
+{
+    enum AVCodecID id = get_codecpar(stream)->codec_id;
+    int target = 0;
+    int32_t dolby = 0;
+
+    if (g_pcm_audio_export_enabled)
+        return 0;
+
+    if (id == AV_CODEC_ID_DTS)
+        dolby = dts_ac3_transcode;
+    else if (id == AV_CODEC_ID_TRUEHD || id == AV_CODEC_ID_MLP)
+        dolby = truehd_ac3_transcode;
+
+    if (dolby)
+        target = (dolby == 2 && (audio_transcode_caps() & AUDIO_XCODE_EAC3)) ? AUDIO_XCODE_EAC3 : AUDIO_XCODE_AC3;
+    else if (aac_he_transcode && (!strcmp(encoding, "A_AAC") || !strcmp(encoding, "A_AAC_LATM")) &&
+             AudioTranscoderIsHEAAC(stream))
+        target = AUDIO_XCODE_AAC;
+
+    return target ? (target & audio_transcode_caps()) : 0;
+}
+
+static int AudioTranscoderSetupTrack(Track_t *track, uint32_t avIdx, AVStream *stream, const char *encoding, Track_t *reuseTrack)
+{
+    int target = AudioTranscoderTarget(stream, encoding);
+    const AVCodec *codec;
+    AVCodecContext *c;
+
+    if (!target)
+        return 0;
+
+    if (reuseTrack && reuseTrack->Id == track->Id && reuseTrack->avCodecCtx)
+    {
+        track->avCodecCtx = reuseTrack->avCodecCtx;
+        track->transcode = target;
+        return 1;
+    }
+
+    codec = avcodec_find_decoder(get_codecpar(stream)->codec_id);
+    c = codec ? wrapped_avcodec_get_context(avIdx, stream) : NULL;
+    if (!c || (!avcodec_is_open(c) && avcodec_open2(c, codec, NULL) < 0))
+    {
+        ffmpeg_err("no decoder to transcode audio stream %d, it is played as it is\n", track->Id);
+        return 0;
+    }
+
+    track->avCodecCtx = c;
+    track->transcode = target;
+    return 1;
+}
+
+#if HAVE_AUDIO_XCODE
+static enum AVSampleFormat AudioTranscoderSampleFmt(const AVCodec *codec)
+{
+    const enum AVSampleFormat *fmt = NULL;
+    const enum AVSampleFormat *it;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 13, 100)
+    int count = 0;
+    if (avcodec_get_supported_config(NULL, codec, AV_CODEC_CONFIG_SAMPLE_FORMAT, 0, (const void **)&fmt, &count) < 0)
+        fmt = NULL;
+#else
+    fmt = codec->sample_fmts;
+#endif
+    if (!fmt || *fmt == AV_SAMPLE_FMT_NONE)
+        return AV_SAMPLE_FMT_FLTP;
+    for (it = fmt; *it != AV_SAMPLE_FMT_NONE; ++it)
+    {
+        if (*it == AV_SAMPLE_FMT_FLTP)
+            return AV_SAMPLE_FMT_FLTP;
+    }
+    return *fmt;
+}
+
+static int AudioTranscoderFrameChannels(const AVFrame *frame)
+{
+#if HAVE_CH_LAYOUT
+    return frame->ch_layout.nb_channels;
+#else
+    return frame->channels;
+#endif
+}
+
+static uint64_t AudioTranscoderLayout(int target, int channels)
+{
+    static const uint64_t aac[] = { 0, AV_CH_LAYOUT_MONO, AV_CH_LAYOUT_STEREO, AV_CH_LAYOUT_SURROUND,
+                                    AV_CH_LAYOUT_4POINT0, AV_CH_LAYOUT_5POINT0_BACK, AV_CH_LAYOUT_5POINT1_BACK };
+
+    if (target == AUDIO_XCODE_AC3 || target == AUDIO_XCODE_EAC3)
+        return AV_CH_LAYOUT_5POINT1;
+    if (channels < 1)
+        return 0;
+    return aac[channels > 6 ? 6 : channels];
+}
+
+static void AudioTranscoderAdtsHeader(uint8_t *adts, int rate_index, int chan_config, int len)
+{
+    adts[0] = 0xFF;
+    adts[1] = 0xF1;
+    adts[2] = (1 << 6) | (rate_index << 2) | ((chan_config >> 2) & 1);
+    adts[3] = ((chan_config & 3) << 6) | ((len >> 11) & 3);
+    adts[4] = (len >> 3) & 0xFF;
+    adts[5] = ((len & 7) << 5) | 0x1F;
+    adts[6] = 0xFC;
+}
+
+static int64_t AudioTranscoderPts(int64_t base, int64_t samples, int rate)
+{
+    int64_t pts;
+
+    if (base == (int64_t)INVALID_PTS_VALUE)
+        return INVALID_PTS_VALUE;
+    pts = base + av_rescale(samples, 90000, rate);
+    return pts < 0 ? (int64_t)INVALID_PTS_VALUE : (pts & 0x01FFFFFFFFLL);
+}
+
+static int64_t AudioTranscoderBase(int64_t base, int64_t samples, int rate, int64_t frame_pts)
+{
+    int64_t ahead = av_rescale(samples, 90000, rate);
+
+    if (frame_pts == (int64_t)INVALID_PTS_VALUE)
+        return base;
+    if (base != (int64_t)INVALID_PTS_VALUE &&
+        audio_xcode_pts_abs(audio_xcode_pts_diff(frame_pts, base + ahead)) <= AUDIO_XCODE_MAX_DRIFT)
+        return base;
+    return frame_pts - ahead;
+}
+
+static void AudioTranscoderFree(AudioTranscoder_t *state)
+{
+    if (state->fifo)
+        av_audio_fifo_free(state->fifo);
+    state->fifo = NULL;
+    swr_free(&state->swr);
+    avcodec_free_context(&state->encoder);
+    av_packet_free(&state->packet);
+    av_freep(&state->adts);
+    state->adts_size = 0;
+}
+
+static void AudioTranscoderClose(AudioTranscoder_t *state)
+{
+    AudioTranscoderFree(state);
+    state->stream = NULL;
+    state->target = 0;
+    state->failed = 0;
+}
+
+static int AudioTranscoderInit(AudioTranscoder_t *state, const AVFrame *in)
+{
+    const int target = state->target;
+    const AVCodec *codec = avcodec_find_encoder(target == AUDIO_XCODE_AC3 ? AV_CODEC_ID_AC3 :
+                                                target == AUDIO_XCODE_EAC3 ? AV_CODEC_ID_EAC3 : AV_CODEC_ID_AAC);
+    const uint64_t layout = AudioTranscoderLayout(target, state->in_channels);
+    AVCodecContext *enc;
+    int channels;
+    int ret;
+
+    if (!codec || !layout || in->sample_rate <= 0 ||
+        (target == AUDIO_XCODE_AAC && avpriv_mpeg4audio_sample_rates[aac_get_sample_rate_index(in->sample_rate)] != in->sample_rate))
+    {
+        ffmpeg_err("no encoder for %d channels %d Hz\n", state->in_channels, in->sample_rate);
+        return -1;
+    }
+
+    state->encoder = enc = avcodec_alloc_context3(codec);
+    state->swr = swr_alloc();
+    state->packet = av_packet_alloc();
+    if (!enc || !state->swr || !state->packet)
+        return -1;
+
+#if HAVE_CH_LAYOUT
+    av_channel_layout_from_mask(&enc->ch_layout, layout);
+    channels = enc->ch_layout.nb_channels;
+#else
+    enc->channel_layout = layout;
+    enc->channels = channels = av_get_channel_layout_nb_channels(layout);
+#endif
+    if (target == AUDIO_XCODE_AC3)
+    {
+        enc->bit_rate = 640000;
+        enc->sample_rate = 48000;
+    }
+    else if (target == AUDIO_XCODE_EAC3)
+    {
+        enc->bit_rate = AUDIO_XCODE_EAC3_BITRATE;
+        enc->sample_rate = 48000;
+    }
+    else
+    {
+        enc->bit_rate = 64000 * channels;
+        enc->sample_rate = in->sample_rate;
+#ifdef AV_PROFILE_AAC_LOW
+        enc->profile = AV_PROFILE_AAC_LOW;
+#else
+        enc->profile = FF_PROFILE_AAC_LOW;
+#endif
+        enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    }
+    enc->sample_fmt = AudioTranscoderSampleFmt(codec);
+    enc->time_base = (AVRational){1, enc->sample_rate};
+
+    ret = avcodec_open2(enc, codec, NULL);
+    if (ret < 0 || enc->frame_size <= 0)
+    {
+        ffmpeg_err("encoder init failed: %d\n", ret);
+        return -1;
+    }
+
+#if HAVE_CH_LAYOUT
+    {
+        AVChannelLayout in_layout = {0};
+        if (av_channel_layout_check(&in->ch_layout))
+            av_channel_layout_copy(&in_layout, &in->ch_layout);
+        else
+            av_channel_layout_default(&in_layout, state->in_channels);
+        av_opt_set_chlayout(state->swr, "in_chlayout", &in_layout, 0);
+        av_opt_set_chlayout(state->swr, "out_chlayout", &enc->ch_layout, 0);
+        av_channel_layout_uninit(&in_layout);
+    }
+#else
+    av_opt_set_int(state->swr, "in_channel_layout",
+                   in->channel_layout ? in->channel_layout : (uint64_t)av_get_default_channel_layout(state->in_channels), 0);
+    av_opt_set_int(state->swr, "out_channel_layout", layout, 0);
+#endif
+    av_opt_set_sample_fmt(state->swr, "in_sample_fmt", in->format, 0);
+    av_opt_set_sample_fmt(state->swr, "out_sample_fmt", enc->sample_fmt, 0);
+    av_opt_set_int(state->swr, "in_sample_rate", in->sample_rate, 0);
+    av_opt_set_int(state->swr, "out_sample_rate", enc->sample_rate, 0);
+    av_opt_set_double(state->swr, "rematrix_maxval", 1.0, 0);
+
+    ret = swr_init(state->swr);
+    if (ret < 0)
+    {
+        ffmpeg_err("resampler init failed: %d\n", ret);
+        return -1;
+    }
+
+    state->fifo = av_audio_fifo_alloc(enc->sample_fmt, channels, enc->frame_size * 2);
+    if (!state->fifo)
+        return -1;
+
+    state->out_channels = channels;
+    state->base_pts = INVALID_PTS_VALUE;
+    state->sent = 0;
+    ffmpeg_printf(1, "audio transcoder ready: %s %d channels %d Hz %d kbit/s\n",
+                  codec->name, channels, enc->sample_rate, (int)(enc->bit_rate / 1000));
+    return 0;
+}
+
+static void AudioTranscoderWrite(AudioTranscoder_t *state, Context_t *context, uint32_t packetStamp)
+{
+    AVPacket *packet = state->packet;
+    AudioVideoOut_t out;
+    int64_t pts = AudioTranscoderPts(state->base_pts,
+                                     packet->pts != AV_NOPTS_VALUE ? packet->pts : state->sent - state->encoder->frame_size,
+                                     state->encoder->sample_rate);
+
+    memset(&out, 0, sizeof(out));
+    out.data = packet->data;
+    out.len = packet->size;
+    out.pts = pts;
+    out.type = "audio";
+    if (state->target == AUDIO_XCODE_AAC)
+    {
+        const int len = packet->size + AAC_HEADER_LENGTH;
+
+        av_fast_malloc(&state->adts, &state->adts_size, len);
+        if (!state->adts || len > 0x1FFF)
+            return;
+        AudioTranscoderAdtsHeader(state->adts, aac_get_sample_rate_index(state->encoder->sample_rate),
+                                  get_chan_config(state->out_channels), len);
+        memcpy(state->adts + AAC_HEADER_LENGTH, packet->data, packet->size);
+        out.data = state->adts;
+        out.len = len;
+    }
+    if (pts != (int64_t)INVALID_PTS_VALUE)
+        ls_set_pts(&ls_last_a, pts);
+    if (!context->playback->BackWard && Write(context->output->audio->Write, context, &out, pts, packetStamp) < 0)
+    {
+        ffmpeg_err("(transcoded) writing data to audio device failed\n");
+    }
+}
+
+static int AudioTranscoderEncode(AudioTranscoder_t *state, Context_t *context, uint32_t packetStamp)
+{
+    AVCodecContext *enc = state->encoder;
+    int ret = 0;
+
+    while (ret >= 0 && av_audio_fifo_size(state->fifo) >= enc->frame_size)
+    {
+        AVFrame *frame = wrapped_frame_alloc();
+        if (!frame)
+            return -1;
+
+        frame->nb_samples = enc->frame_size;
+        frame->format = enc->sample_fmt;
+        frame->sample_rate = enc->sample_rate;
+        frame->pts = state->sent;
+#if HAVE_CH_LAYOUT
+        ret = av_channel_layout_copy(&frame->ch_layout, &enc->ch_layout);
+#else
+        frame->channel_layout = enc->channel_layout;
+        frame->channels = enc->channels;
+#endif
+        if (ret >= 0)
+            ret = av_frame_get_buffer(frame, 0);
+        if (ret >= 0 && av_audio_fifo_read(state->fifo, (void **)frame->extended_data, frame->nb_samples) < frame->nb_samples)
+            ret = -1;
+        if (ret >= 0)
+            ret = avcodec_send_frame(enc, frame);
+        wrapped_frame_free(&frame);
+        if (ret < 0)
+            break;
+
+        state->sent += enc->frame_size;
+        while ((ret = avcodec_receive_packet(enc, state->packet)) >= 0)
+        {
+            AudioTranscoderWrite(state, context, packetStamp);
+            av_packet_unref(state->packet);
+        }
+        if (ret == AVERROR(EAGAIN))
+            ret = 0;
+    }
+    return ret < 0 ? -1 : 0;
+}
+
+static int AudioTranscoderProcess(AudioTranscoder_t *state, Context_t *context, Track_t *track,
+                                  AVFrame *decoded, int64_t frame_pts, int64_t packet_pts, uint32_t packetStamp)
+{
+    const int in_channels = AudioTranscoderFrameChannels(decoded);
+    uint8_t **converted = NULL;
+    int out_samples;
+    int ret;
+
+    if (state->stream != track->stream || state->target != track->transcode || in_channels != state->in_channels ||
+        decoded->sample_rate != state->in_rate || decoded->format != state->in_format)
+    {
+        AudioTranscoderClose(state);
+        state->stream = track->stream;
+        state->target = track->transcode;
+        state->in_channels = in_channels;
+        state->in_rate = decoded->sample_rate;
+        state->in_format = decoded->format;
+        if (AudioTranscoderInit(state, decoded) < 0)
+        {
+            ffmpeg_err("audio transcoder set-up failed, no audio for this track\n");
+            AudioTranscoderFree(state);
+            state->failed = 1;
+        }
+    }
+    if (state->failed)
+        return -1;
+
+    if (frame_pts == (int64_t)INVALID_PTS_VALUE && state->base_pts == (int64_t)INVALID_PTS_VALUE)
+        frame_pts = packet_pts;
+    state->base_pts = AudioTranscoderBase(state->base_pts, state->sent + av_audio_fifo_size(state->fifo),
+                                          state->encoder->sample_rate, frame_pts);
+
+    out_samples = av_rescale_rnd(swr_get_delay(state->swr, decoded->sample_rate) + decoded->nb_samples,
+                                 state->encoder->sample_rate, decoded->sample_rate, AV_ROUND_UP);
+    ret = av_samples_alloc_array_and_samples(&converted, NULL, state->out_channels, out_samples,
+                                             state->encoder->sample_fmt, 0);
+    if (ret >= 0)
+    {
+        ret = swr_convert(state->swr, converted, out_samples,
+                          (const uint8_t **)decoded->extended_data, decoded->nb_samples);
+        if (ret > 0 && av_audio_fifo_write(state->fifo, (void **)converted, ret) < ret)
+            ret = -1;
+        av_freep(&converted[0]);
+        av_freep(&converted);
+    }
+    if (ret >= 0)
+        ret = AudioTranscoderEncode(state, context, packetStamp);
+    if (ret < 0)
+    {
+        ffmpeg_err("audio transcoding failed, no audio for this track\n");
+        AudioTranscoderFree(state);
+        state->failed = 1;
+        return -1;
+    }
+    return 0;
+}
+#else
+static void AudioTranscoderClose(AudioTranscoder_t *state)
+{
+    (void)state;
+}
+
+static int AudioTranscoderProcess(AudioTranscoder_t *state, Context_t *context, Track_t *track,
+                                  AVFrame *decoded, int64_t frame_pts, int64_t packet_pts, uint32_t packetStamp)
+{
+    (void)state; (void)context; (void)track; (void)decoded; (void)frame_pts; (void)packet_pts; (void)packetStamp;
+    return -1;
+}
+#endif
+
 /* **************************** */
 /* Worker Thread                */
 /* **************************** */
@@ -2645,6 +3414,8 @@ static void FFMPEGThread(Context_t *context)
     g_context = context;
 
     SwrContext *swr = NULL;
+    AudioTranscoder_t audioTranscoder;
+    memset(&audioTranscoder, 0, sizeof(audioTranscoder));
     AVFrame *decoded_frame = NULL;
     int32_t out_sample_rate = 44100;
 #if HAVE_CH_LAYOUT
@@ -2670,6 +3441,7 @@ static void FFMPEGThread(Context_t *context)
     bool do_seek_target_seconds = false;
     bool flush_only = false;
     bool is_zero_seek = false;
+    bool seek_after = false;
 
     int64_t seek_target_bytes = 0;
     bool do_seek_target_bytes = false;
@@ -2700,6 +3472,17 @@ static void FFMPEGThread(Context_t *context)
     ffmpeg_printf(10, "bufferSize [%u]\n", bufferSize);
 
     int awaitAudio = g_hls_await_audio;
+#ifdef HAVE_KEYFRAME_TRICK
+    trickUnwindable = false;
+    trickHold = false;
+    trickSpeed = 0;
+    trickStep = false;
+    trickSought = false;
+    seekWaitVideoKey = false;
+    readKeyCount = 0;
+    readKeyNext = 0;
+#endif
+    fake_range_reset(&fakeRange);
     int startAudio = 0;
 
     int8_t isWaitingForFinish = 0;
@@ -2756,9 +3539,15 @@ static void FFMPEGThread(Context_t *context)
             continue;
         }
 
+#ifdef HAVE_KEYFRAME_TRICK
+        /* the read lock is taken again at once while packets are dropped:
+         * a trick command waiting for the write lock gets it now */
+        if (__atomic_load_n(&trickCmdWaiting, __ATOMIC_SEQ_CST))
+            usleep(2000);
+#endif
         getMutex(__FILE__, __FUNCTION__,__LINE__);
 
-        if (!context->playback || !context->playback->isPlaying)
+        if (!context->playback || !context->playback->isPlaying || context->playback->isSeeking)
         {
             releaseMutex(__FILE__, __FUNCTION__,__LINE__);
             if(!isWaitingForFinish)
@@ -2789,7 +3578,12 @@ static void FFMPEGThread(Context_t *context)
             g_seek_flush_only = false;
             is_zero_seek = g_is_zero_seek;
             g_is_zero_seek = false;
+            seek_after = g_seek_after;
+            g_seek_after = false;
             g_do_seek_target_seconds = false;
+#ifdef HAVE_KEYFRAME_TRICK
+            trickHold = false;
+#endif
         }
         releaseSeekMutex();
 
@@ -2808,6 +3602,11 @@ static void FFMPEGThread(Context_t *context)
                         if (i == 1)
                         {
                             prev_seek_time_sec = seek_target_seconds;
+                        }
+                        if (i == 0)
+                        {
+                            fake_range_seek(&fakeRange, raw_seek_target_seconds,
+                                            !is_zero_seek && !use_custom_io[0] && fake_range_input(avContextTab[0]));
                         }
                         if (avContextTab[i]->start_time != AV_NOPTS_VALUE)
                         {
@@ -2838,7 +3637,7 @@ static void FFMPEGThread(Context_t *context)
                          * wechsel, siehe g_is_zero_seek) wird bewusst ausgenommen: ohne diese
                          * Ausnahme wuerde ein reiner Spurwechsel bei VBR-Streams durch die
                          * Byte-Schaetzung einen kleinen, ungewollten Zeitsprung verursachen. */
-                        if (!is_zero_seek && avContextTab[i]->pb && avContextTab[i]->iformat &&
+                        if (!is_zero_seek && !seek_after && avContextTab[i]->pb && avContextTab[i]->iformat &&
                             0 == strncmp(avContextTab[i]->iformat->name, "mpegts", 6) &&
                             avContextTab[i]->url &&
                             (0 == strncmp(avContextTab[i]->url, "http://", 7) || 0 == strncmp(avContextTab[i]->url, "https://", 8)))
@@ -2904,8 +3703,15 @@ static void FFMPEGThread(Context_t *context)
 
                         if (!seek_done)
                         {
-                            //av_seek_frame(avContextTab[i], -1, seek_target_seconds, 0);
-                            avformat_seek_file(avContextTab[i], -1, INT64_MIN, seek_target_seconds, INT64_MAX, 0);
+                            int seeked = -1;
+                            if (seek_after)
+                            {
+                                seeked = avformat_seek_file(avContextTab[i], -1, seek_target_seconds, seek_target_seconds, INT64_MAX, 0);
+                                if (seeked < 0)
+                                    ffmpeg_printf(10, "no keyframe after %"PRId64" us in context %u\n", seek_target_seconds, i);
+                            }
+                            if (seeked < 0)
+                                avformat_seek_file(avContextTab[i], -1, INT64_MIN, seek_target_seconds, INT64_MAX, 0);
                         }
                     }
                     else
@@ -2946,10 +3752,12 @@ static void FFMPEGThread(Context_t *context)
             } 
             else
             {
+                fake_range_reset(&fakeRange);
                 container_ffmpeg_seek_bytes(seek_target_bytes);
             }
             do_seek_target_seconds = false;
             do_seek_target_bytes = false;
+            seek_after = false;
             
             restart_audio_resampling = 1;
             currentVideoPts = -1;
@@ -2957,6 +3765,12 @@ static void FFMPEGThread(Context_t *context)
             latestPts = 0;
             latest_pts_publish();
             aac_pts_dejitter_reset(&aacPtsDejitter);
+#ifdef HAVE_KEYFRAME_TRICK
+            /* a trick step may have been waiting */
+            seekWaitVideoKey = false;
+            seekVideoKeyPts = INVALID_PTS_VALUE;
+            seekVideoSkipped = 0;
+#endif
 
             // flush streams
             uint32_t i = 0;
@@ -2981,6 +3795,111 @@ static void FFMPEGThread(Context_t *context)
             flv2mpeg4_context_reset(&flv2mpeg4_context);
 #endif
         }
+
+#ifdef HAVE_KEYFRAME_TRICK
+        if (trickHold)
+        {
+            /* a front end that does not seek after the end: on after 2 s */
+            if (av_gettime_relative() < trickHoldUs)
+            {
+                releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                usleep(5000);
+                continue;
+            }
+            trickHold = false;
+        }
+        if (trickSpeed && trickStep && avContextTab[0])
+        {
+            fake_range_reset(&fakeRange);
+            if (av_gettime_relative() < trickDueUs)
+            {
+                releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                usleep(5000);
+                continue;
+            }
+            int64_t key = av_rescale(trickKeyPts, AV_TIME_BASE, 90000);
+            int64_t step90 = (int64_t)trickSpeed * TRICK_STEP_90K * (1LL << trickMiss);
+            int64_t target = key + av_rescale(step90, AV_TIME_BASE, 90000);
+            trickReadOnPts = trickSpeed > 0 ? trickKeyPts + step90 / 2 : INVALID_PTS_VALUE;
+            trickCheckUs = AV_NOPTS_VALUE;
+            trickCheckKeyUs = key;
+            trickCheckStepUs = target - key;
+            if (avContextTab[0]->start_time != AV_NOPTS_VALUE)
+            {
+                key += avContextTab[0]->start_time;
+                target += avContextTab[0]->start_time;
+            }
+            AVFormatContext *in = avContextTab[0];
+            int bytesOk = trick_bytes_ok(in);
+            int ret = -1;
+            if (!trickUseBytes || !bytesOk)
+            {
+                ret = trickSpeed > 0 ?
+                    avformat_seek_file(in, -1, key + 1, target, INT64_MAX, 0) :
+                    avformat_seek_file(in, -1, INT64_MIN, target, key - 1, 0);
+                ffmpeg_printf(10, "trick: seek from %"PRId64" to %"PRId64" us: %d\n", key, target, ret);
+                if (ret >= 0 && trickHttp)
+                    trickCheckUs = trickCheckKeyUs + trickCheckStepUs;
+            }
+            if (ret < 0 && bytesOk)
+            {
+                int64_t size = avio_size(in->pb);
+                int64_t rate = in->bit_rate > 0 ? in->bit_rate / 8 :
+                               (size > 0 && in->duration > 0 ? av_rescale(size, AV_TIME_BASE, in->duration) : 0);
+                if (rate > 0)
+                {
+                    int64_t from = trickKeyPos >= 0 ? trickKeyPos : av_rescale(trickKeyPts, rate, 90000);
+                    int64_t pos = from + av_rescale(step90, rate, 90000);
+                    if (pos < 0 && from > 0)
+                        pos = 0;
+                    ret = -1;
+                    if (pos >= 0 && (size <= 0 || pos < size))
+                    {
+                        ret = avformat_seek_file(in, -1, INT64_MIN, pos, INT64_MAX, AVSEEK_FLAG_BYTE);
+                        ffmpeg_printf(10, "trick: seek from byte %"PRId64" to %"PRId64": %d\n", from, pos, ret);
+                    }
+                    if (ret >= 0 && trickHttp && trickKeyPos >= 0 && trickKeyPosPts != INVALID_PTS_VALUE)
+                    {
+                        trickCheckKeyUs = av_rescale(trickKeyPosPts, AV_TIME_BASE, 90000);
+                        trickCheckUs = trickCheckKeyUs + trickCheckStepUs;
+                    }
+                }
+            }
+            if (ret < 0)
+            {
+                /* the end or the start: the last picture stays */
+                ffmpeg_printf(10, "trick: seek to %"PRId64" us failed (%d)\n", target, ret);
+                trickDueUs = INT64_MAX;
+                E2iSendMsg("{\"PLAYBACK_TRICK_END\":{\"dir\":%d}}\n", trickSpeed > 0 ? 1 : -1);
+                releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                continue;
+            }
+            /* War der Demuxer bei einer kurzen Datei oder am Filmende bereits
+             * im EOF-Wartezustand (isWaitingForFinish == 1), muss das nach dem
+             * Trick-Seek zurueckgesetzt werden, sonst ueberspringt die Schleife
+             * av_read_frame() und beendet den Player per Finish-Timeout mitten
+             * beim Spulen. */
+            isWaitingForFinish = 0;
+            isEOFReached[0] = 0;
+            reset_finish_timeout();
+            /* PTS-Offset-Cache wie nach einem regulären Seek zurücksetzen
+             * (sessionBasePts bleibt erhalten), damit resolveAndCachePtsOffset()
+             * den Spulsprung nicht als Diskontinuität herausrechnet. */
+            lastGoodVideoPts = -1;
+            lastGoodAudioPts = -1;
+            memset(videoPtsOffsetCache, 0, sizeof(videoPtsOffsetCache));
+            memset(audioPtsOffsetCache, 0, sizeof(audioPtsOffsetCache));
+            videoJustSeeked = true;
+            audioJustSeeked = true;
+            lastVideoDts = -1;
+            lastAudioDts = -1;
+            trickStep = false;
+            trickSought = true;
+            seekWaitVideoKey = true;
+            seekVideoKeyPts = INVALID_PTS_VALUE;
+            seekVideoSkipped = 0;
+        }
+#endif
 
         int ffmpegStatus = 0;
         if(!isWaitingForFinish)
@@ -3010,6 +3929,13 @@ static void FFMPEGThread(Context_t *context)
             {
                 cAVIdx = 0;
             }
+#ifdef HAVE_KEYFRAME_TRICK
+            /* the keyframes come from the video context */
+            if (trickSpeed)
+            {
+                cAVIdx = 0;
+            }
+#endif
         }
 
         if (bufferSize > 0)
@@ -3148,7 +4074,8 @@ static void FFMPEGThread(Context_t *context)
              * den Track auf den neuen Stream ummelden. */
             {
                 if (videoTrack && videoTrack->AVIdx == cAVIdx && videoTrack->Id != pid &&
-                    get_codecpar(pktStream)->codec_type == AVMEDIA_TYPE_VIDEO)
+                    get_codecpar(pktStream)->codec_type == AVMEDIA_TYPE_VIDEO &&
+                    !(pktStream->disposition & AV_DISPOSITION_ATTACHED_PIC))
                 {
                     bool haveValidDims = get_codecpar(pktStream)->width > 0 && get_codecpar(pktStream)->height > 0;
 
@@ -3274,7 +4201,7 @@ static void FFMPEGThread(Context_t *context)
                         }
                     }
 
-                    if (audioTrack->inject_as_pcm == 1)
+                    if (audioTrack->inject_as_pcm == 1 || audioTrack->transcode)
                     {
                         AVCodecContext *newCodecCtx = wrapped_avcodec_get_context(cAVIdx, pktStream);
                         const AVCodec *codec = newCodecCtx ? avcodec_find_decoder(get_codecpar(pktStream)->codec_id) : NULL;
@@ -3306,6 +4233,78 @@ static void FFMPEGThread(Context_t *context)
             }
 
             ffmpeg_printf(200, "packet.size %d - index %d\n", packet.size, pid);
+
+            if (cAVIdx == 0 &&
+#ifdef HAVE_KEYFRAME_TRICK
+                !trickSpeed &&
+#endif
+                avContextTab[0]->streams[packet.stream_index]->discard != AVDISCARD_ALL)
+            {
+                AVStream *st = avContextTab[0]->streams[packet.stream_index];
+                int64_t ts = packet.pts != AV_NOPTS_VALUE ? packet.pts : packet.dts;
+                int64_t t_us = AV_NOPTS_VALUE;
+
+                if (ts != AV_NOPTS_VALUE)
+                {
+                    t_us = av_rescale_q(ts, st->time_base, AV_TIME_BASE_Q);
+                    if (avContextTab[0]->start_time != AV_NOPTS_VALUE)
+                        t_us -= avContextTab[0]->start_time;
+                }
+                int is_video_pkt = (videoTrack && videoTrack->AVIdx == 0 && videoTrack->Id == pid &&
+                                    get_codecpar(pktStream)->codec_type == AVMEDIA_TYPE_VIDEO);
+                int fakeRangeDrop = fake_range_packet(&fakeRange, t_us,
+                                                      videoTrack != NULL && videoTrack->AVIdx == 0,
+                                                      is_video_pkt,
+                                                      (packet.flags & AV_PKT_FLAG_KEY) != 0);
+                if (fakeRangeDrop)
+                {
+                    wrapped_packet_unref(&packet);
+                    if (fakeRangeDrop == 2 &&
+                        avformat_seek_file(avContextTab[0], -1, INT64_MIN, 0, INT64_MAX, AVSEEK_FLAG_BYTE) < 0)
+                        ffmpeg_err("seek to the start failed\n");
+                    releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                    continue;
+                }
+            }
+
+#ifdef HAVE_KEYFRAME_TRICK
+            if (trickSpeed && trickSought && trickCheckUs != AV_NOPTS_VALUE && cAVIdx == 0)
+            {
+                AVStream *st = avContextTab[0]->streams[packet.stream_index];
+                int64_t t = packet.pts != AV_NOPTS_VALUE ? packet.pts : packet.dts;
+
+                if (t != AV_NOPTS_VALUE)
+                {
+                    int64_t want = trickCheckUs;
+
+                    t = av_rescale_q(t, st->time_base, AV_TIME_BASE_Q);
+                    if (avContextTab[0]->start_time != AV_NOPTS_VALUE)
+                        t -= avContextTab[0]->start_time;
+                    if (trick_landing(t))
+                    {
+                        ffmpeg_err("trick: step to %"PRId64" us landed at %"PRId64" us: the server sent data "
+                                   "before the range, this input is not wound\n", want, t);
+                        trickUnwindable = true;
+                        trickDueUs = INT64_MAX;
+                        trickStep = true;
+                        trickSought = false;
+                        E2iSendMsg("{\"PLAYBACK_TRICK_FAILED\":{\"dir\":%d}}\n", trickSpeed > 0 ? 1 : -1);
+                        if (ffmpeg_trick_lost_cb)
+                            ffmpeg_trick_lost_cb();
+                        wrapped_packet_unref(&packet);
+                        releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                        continue;
+                    }
+                }
+            }
+            if (trickSpeed && !(videoTrack && (videoTrack->AVIdx == cAVIdx) && (videoTrack->Id == pid) &&
+                get_codecpar(pktStream)->codec_type == AVMEDIA_TYPE_VIDEO))
+            {
+                wrapped_packet_unref(&packet);
+                releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                continue;
+            }
+#endif
 
             /* Bei einem Segment-/Discontinuity-Uebergang kann der Demuxer einem neuen
              * Stream zufaellig dieselbe ->id wie ein zuvor bekannter Track vergeben
@@ -3398,6 +4397,9 @@ static void FFMPEGThread(Context_t *context)
                     bool gapExplainedByPause = context->playback->isPaused ||
                         (__atomic_load_n(&g_lastPlaybackContinueMonoUs, __ATOMIC_ACQUIRE) > prevGoodVideoPtsMonoUs);
                     if (videoWasLongGapBefore && !gapExplainedByPause &&
+#ifdef HAVE_KEYFRAME_TRICK
+                        !trickSpeed &&
+#endif
                         currentVideoPts != INVALID_PTS_VALUE &&
                         context->playback->isPlaying && !context->playback->isSeeking)
                     {
@@ -3418,6 +4420,28 @@ static void FFMPEGThread(Context_t *context)
                         update_max_injected_pts(latestPts);
                     }
                     
+#ifdef HAVE_KEYFRAME_TRICK
+                    if (!trickSpeed && cAVIdx == 0 && (packet.flags & AV_PKT_FLAG_KEY) && packet.pos >= 0 &&
+                        pts != INVALID_PTS_VALUE)
+                    {
+                        read_key_add(pts, packet.pos);
+                    }
+                    if (seekWaitVideoKey)
+                    {
+                        if (!(packet.flags & AV_PKT_FLAG_KEY))
+                            seekVideoSkipped++;
+                        if ((packet.flags & AV_PKT_FLAG_KEY) || seekVideoSkipped > 250)
+                        {
+                            seekWaitVideoKey = false;
+                            seekVideoKeyPts = pts;
+                            ffmpeg_printf(10, "first video %s after the seek, pts %"PRId64"\n", seekVideoSkipped > 250 ? "packet" : "keyframe", pts);
+                        }
+                        else
+                        {
+                            skipPacket = true;
+                        }
+                    }
+#endif
                     if (context->playback->isTSLiveMode)
                     {
                         if (dts != INVALID_PTS_VALUE)
@@ -3472,10 +4496,87 @@ static void FFMPEGThread(Context_t *context)
 
                     ffmpeg_printf(200, "VideoTrack index = %d %"PRId64"\n",pid, currentVideoPts);
 
+#ifdef HAVE_KEYFRAME_TRICK
+                    if (trickSpeed && !trickSought)
+                    {
+                        ffmpeg_printf(20, "trick: packet %"PRId64" from before the seek dropped\n", pts);
+                        wrapped_packet_unref(&packet);
+                        releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                        continue;
+                    }
+                    if (trickSpeed && pts != INVALID_PTS_VALUE &&
+                        (trickSpeed > 0 ? pts <= trickKeyPts : pts >= trickKeyPts))
+                    {
+                        ffmpeg_printf(10, "trick: keyframe %"PRId64" not beyond %"PRId64"\n", pts, trickKeyPts);
+                        trickStep = true;
+                        trickUseBytes = true;
+                        if (trickMiss < 12)
+                            trickMiss++;
+                        if (++trickMissRun > 8)
+                        {
+                            ffmpeg_printf(10, "trick: no keyframe beyond %"PRId64"\n", trickKeyPts);
+                            trickDueUs = INT64_MAX;
+                            E2iSendMsg("{\"PLAYBACK_TRICK_END\":{\"dir\":%d}}\n", trickSpeed > 0 ? 1 : -1);
+                        }
+                        wrapped_packet_unref(&packet);
+                        releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                        continue;
+                    }
+                    if (trickSpeed > 0 && pts != INVALID_PTS_VALUE && trickReadOnPts != INVALID_PTS_VALUE &&
+                        pts < trickReadOnPts)
+                    {
+                        ffmpeg_printf(20, "trick: keyframe %"PRId64" read over\n", pts);
+                        seekWaitVideoKey = true;
+                        seekVideoSkipped = 0;
+                        wrapped_packet_unref(&packet);
+                        releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                        continue;
+                    }
+                    if (trickSpeed)
+                    {
+                        trickMissRun = 0;
+                        if (trickMiss > 0)
+                            trickMiss--;
+                        int64_t dist = (pts == INVALID_PTS_VALUE) ? 0 : (pts - trickAnchorPts) * (trickSpeed > 0 ? 1 : -1);
+                        if (dist < 0)
+                        {
+                            dist = 0;
+                        }
+                        if (trickFirst)
+                        {
+                            int64_t cap = (int64_t)abs(trickSpeed) * TRICK_STEP_90K;
+                            if (pts != INVALID_PTS_VALUE && dist > cap)
+                            {
+                                trickAnchorPts = pts - (trickSpeed > 0 ? cap : -cap);
+                                dist = cap;
+                            }
+                            trickFirst = false;
+                        }
+                        dist /= abs(trickSpeed);
+                        if (pts != INVALID_PTS_VALUE)
+                        {
+                            trickKeyPts = pts;
+                        }
+                        trickKeyPos = packet.pos;
+                        trickKeyPosPts = trickKeyPts;
+                        trickOutPts = pts = dts = (trickBasePts + dist) & 0x1FFFFFFFFLL;
+                        trickDueUs = trickStartUs + av_rescale(dist, 1000000LL, 90000);
+                        trick_shown_add(trickOutPts, trickKeyPts, trickKeyPos);
+                        trickStep = true;
+                        trickSought = false;
+                        ffmpeg_printf(10, "trick: keyframe %"PRId64" as %"PRId64"\n", trickKeyPts, pts);
+                    }
+#endif
+
                     avOut.data       = packet.data;
                     avOut.len        = packet.size;
                     avOut.pts        = pts;
                     avOut.dts        = dts;
+                    /* Aktuelle Extradata direkt vom Stream des Pakets uebernehmen
+                     * (skyjet18 86e523e): verhindert Use-after-Free bei HLS-Codec-
+                     * oder PID-Wechsel nach einer Discontinuity. */
+                    videoTrack->extraData = get_codecpar(pktStream)->extradata;
+                    videoTrack->extraSize = get_codecpar(pktStream)->extradata_size;
                     avOut.extradata  = videoTrack->extraData;
                     avOut.extralen   = videoTrack->extraSize;
                     avOut.frameRate  = videoTrack->frame_rate;
@@ -3487,7 +4588,21 @@ static void FFMPEGThread(Context_t *context)
                     
                     if (avContextTab[cAVIdx]->iformat->flags & AVFMT_TS_DISCONT)
                     {
-                        avOut.infoFlags = 1; // TS container
+                        avOut.infoFlags |= WRITER_INFO_TS_CONTAINER; // TS container
+                    }
+                    if (get_codecpar(pktStream)->codec_id == AV_CODEC_ID_HEVC &&
+                        get_codecpar(pktStream)->color_trc == AVCOL_TRC_ARIB_STD_B67)
+                    {
+                        avOut.infoFlags |= WRITER_INFO_HLG_SEI;
+                    }
+                    if (g_verbose_logging && get_codecpar(pktStream)->codec_id == AV_CODEC_ID_HEVC &&
+                        g_videoPacketsWritten < 3)
+                    {
+                        printf("{\"log\":\"HEVC pkt #%lld: key=%d color_trc=%d hlg_sei=%d\"}\n",
+                               (long long)g_videoPacketsWritten + 1,
+                               (packet.flags & AV_PKT_FLAG_KEY) ? 1 : 0,
+                               (int)get_codecpar(pktStream)->color_trc,
+                               (avOut.infoFlags & WRITER_INFO_HLG_SEI) ? 1 : 0);
                     }
 
                     /* INVALID_PTS_VALUE (0x200000000, ein Bit ueber der 33-Bit-PES-
@@ -3576,14 +4691,14 @@ static void FFMPEGThread(Context_t *context)
                     continue;
                 }
 
-                if (audioTrack->inject_raw_pcm != 1 && audioTrack->inject_as_pcm != 1 &&
+                if (audioTrack->inject_raw_pcm != 1 && audioTrack->inject_as_pcm != 1 && !audioTrack->transcode &&
                     packet.data && packet.size > 0)
                 {
                     audio_live_header_channels(audioTrack->Id, audioTrack->stream, audioTrack->channels,
                                                packet.data, (size_t)packet.size);
                 }
 
-                if (audioTrack->inject_raw_pcm != 1 && audioTrack->inject_as_pcm != 1 &&
+                if (audioTrack->inject_raw_pcm != 1 && audioTrack->inject_as_pcm != 1 && !audioTrack->transcode &&
                     (get_codecpar(audioTrack->stream)->codec_id == AV_CODEC_ID_AAC ||
                      get_codecpar(audioTrack->stream)->codec_id == AV_CODEC_ID_AAC_LATM))
                 {
@@ -3610,6 +4725,8 @@ static void FFMPEGThread(Context_t *context)
                 uint32_t audioExtradataSize = get_codecpar(audioTrack->stream)->extradata_size;
                     
                 ffmpeg_printf(200, "AudioTrack index = %d\n",pid);
+                if (audioTranscoder.stream && !audioTrack->transcode)
+                    AudioTranscoderClose(&audioTranscoder);
                 if (audioTrack->inject_raw_pcm == 1)
                 {
                     ffmpeg_printf(200,"write audio raw pcm\n");
@@ -3641,7 +4758,7 @@ static void FFMPEGThread(Context_t *context)
                         ffmpeg_err("(raw pcm) writing data to audio device failed\n");
                     }
                 }
-                else if (audioTrack->inject_as_pcm == 1 && audioTrack->avCodecCtx)
+                else if ((audioTrack->inject_as_pcm == 1 || audioTrack->transcode) && audioTrack->avCodecCtx)
                 {
                     AVCodecContext *c = audioTrack->avCodecCtx;
 
@@ -3666,6 +4783,8 @@ static void FFMPEGThread(Context_t *context)
                             wrapped_frame_free(&decoded_frame);
                             decoded_frame = NULL;
                         }
+                        if (audioTranscoder.stream)
+                            AudioTranscoderClose(&audioTranscoder);
                     }
 #if (LIBAVFORMAT_VERSION_MAJOR > 57) || ((LIBAVFORMAT_VERSION_MAJOR == 57) && (LIBAVFORMAT_VERSION_MINOR > 32))
                     while (packet.size > 0 || (!packet.size && !packet.data)) 
@@ -3676,6 +4795,13 @@ static void FFMPEGThread(Context_t *context)
                         if(do_seek_target_seconds || do_seek_target_bytes)
                         {
                             break;
+                        }
+                        {
+                            Track_t *selected = NULL;
+                            context->manager->audio->Command(context, MANAGER_GET_TRACK, &selected);
+                            if (!selected || selected->avCodecCtx != c)
+                                break;
+                            audioTrack = selected;
                         }
                         
                         if (!decoded_frame)
@@ -3779,6 +4905,19 @@ static void FFMPEGThread(Context_t *context)
                             {
                                 audio_live_frame(audioTrack->Id, dec_ch, audioTrack->channels);
                             }
+                        }
+                        if (audioTrack->transcode)
+                        {
+                            int64_t best_ts = wrapped_frame_get_best_effort_timestamp(decoded_frame);
+                            int64_t frame_pts = (best_ts != (int64_t)AV_NOPTS_VALUE)
+                                ? lookupCachedPtsOffset(audioPtsOffsetCache, PTS_OFFSET_CACHE_SIZE,
+                                                        (void *)pktStream, calcPts(pktStream, best_ts))
+                                : (int64_t)INVALID_PTS_VALUE;
+                            if (AudioTranscoderProcess(&audioTranscoder, context, audioTrack, decoded_frame,
+                                                       frame_pts, pts, packetStamp) < 0)
+                                break;
+                            restart_audio_resampling = 0;
+                            continue;
                         }
                         int32_t e = 0;
                         if (!swr) 
@@ -3903,6 +5042,10 @@ static void FFMPEGThread(Context_t *context)
                                 &audioJustSeeked);
                         if (currentAudioPts != INVALID_PTS_VALUE) ls_set_pts(&ls_last_a, currentAudioPts);
                         out_samples = swr_convert(swr, &output[0], out_samples, (const uint8_t **) decoded_frame->extended_data, in_samples);
+                        if (out_samples > 0 && 2 == out_channels)
+                        {
+                            pcm_select_channel((int16_t *)output[0], out_samples, pcm_audio_channel);
+                        }
                         
                         //////////////////////////////////////////////////////////////////////
                         // Update pcmExtradata according to decode parameters
@@ -4083,6 +5226,23 @@ static void FFMPEGThread(Context_t *context)
         }
         else
         {
+#ifdef HAVE_KEYFRAME_TRICK
+            if (trickSpeed && ffmpegStatus < 0 && ffmpegStatus != AVERROR_EXIT && !PlaybackDieNow(0))
+            {
+                /* the end of the input while winding: the last picture
+                 * stays, as when no keyframe is beyond it; c plays on */
+                if (trickDueUs != INT64_MAX)
+                {
+                    ffmpeg_printf(10, "trick: end of the input after %"PRId64"\n", trickKeyPts);
+                    trickDueUs = INT64_MAX;
+                    E2iSendMsg("{\"PLAYBACK_TRICK_END\":{\"dir\":%d}}\n", trickSpeed > 0 ? 1 : -1);
+                }
+                trickStep = true;
+                releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                usleep(10000);
+                continue;
+            }
+#endif
             if( 0 != ffmpegStatus )
             {
                 static char errbuf[256];
@@ -4167,6 +5327,7 @@ static void FFMPEGThread(Context_t *context)
     {
         wrapped_frame_free(&decoded_frame);
     }
+    AudioTranscoderClose(&audioTranscoder);
     
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(56, 34, 100)
     mpeg4p2_context_close(mpeg4p2_context);
@@ -4489,6 +5650,7 @@ static int open_input_retrying(Context_t *context, int32_t AVIdx, const char *fi
     uint32_t window = p->httpTimeout > OPEN_HTTP_RETRY_WINDOW_MS ? p->httpTimeout : OPEN_HTTP_RETRY_WINDOW_MS;
     int64_t start = av_gettime_relative();
     int attempt, err;
+    int lateRetry = 0;
 
     if (http && av_dict_copy(&saved, *opts, 0) < 0)
     {
@@ -4502,9 +5664,18 @@ static int open_input_retrying(Context_t *context, int32_t AVIdx, const char *fi
             break;
         if ((av_gettime_relative() - start) / 1000 >= (int64_t)window)
         {
-            ffmpeg_err("open failed %d after %u s, not tried again: %s\n",
-                       err, (unsigned)((av_gettime_relative() - start) / AV_TIME_BASE), filename);
-            break;
+            /* Ein Zusatzversuch nach ETIMEDOUT fuer traege IPTV-Server, die
+             * erst die zweite Anfrage bedienen (skyjet18 15fb1c1). */
+            if (err == AVERROR(ETIMEDOUT) && !lateRetry)
+            {
+                lateRetry = 1;
+            }
+            else
+            {
+                ffmpeg_err("open failed %d after %u s, not tried again: %s\n",
+                           err, (unsigned)((av_gettime_relative() - start) / AV_TIME_BASE), filename);
+                break;
+            }
         }
         ffmpeg_err("open failed %d (attempt %d of %d), trying again: %s\n",
                    err, attempt, OPEN_HTTP_ATTEMPTS, filename);
@@ -4920,6 +6091,10 @@ int32_t container_ffmpeg_init_av_context(Context_t *context, char *filename, uin
     /* Nicht konsumierte Optionen nach erfolgreichem Open freigeben (skyjet18 fc4f6f3) */
     av_dict_free(&avio_opts);
 
+    if (AVIdx == 0)
+        context->playback->isDash = (avContextTab[0]->iformat &&
+            !strcmp(avContextTab[0]->iformat->name, "dash")) ? 1 : 0;
+
     //ffmpeg5: error: assignment of member 'flags' in read-only object -> so commented out next line
     //avContextTab[AVIdx]->iformat->flags |= AVFMT_SEEK_TO_PTS;
     /* AVFMT_FLAG_DISCARD_CORRUPT: Live-Mitschnitt mit -L AV_DEBUG_LEVEL:24
@@ -4992,6 +6167,285 @@ int32_t container_ffmpeg_init_av_context(Context_t *context, char *filename, uin
 //for buffered io (end)
     
     return 0;
+}
+
+/* The chapters of the main input (avContextTab[0]) for c_l, taken at the
+ * open. The command loop reads them under their own lock: the container lock
+ * is held by the play thread while a read waits for the network. */
+static pthread_mutex_t chapters_mutex = PTHREAD_MUTEX_INITIALIZER;
+static ContainerChapter_t *chapters = NULL;
+static int32_t chaptersCount = 0;
+
+static int compare_chapters(const void *a, const void *b)
+{
+    const ContainerChapter_t *x = a;
+    const ContainerChapter_t *y = b;
+
+    if (x->start_ms != y->start_ms)
+        return x->start_ms < y->start_ms ? -1 : 1;
+    return x->index < y->index ? -1 : (x->index > y->index);
+}
+
+static void chapters_free(void)
+{
+    int32_t i;
+
+    pthread_mutex_lock(&chapters_mutex);
+    for (i = 0; i < chaptersCount; ++i)
+        free(chapters[i].title);
+    free(chapters);
+    chapters = NULL;
+    chaptersCount = 0;
+    pthread_mutex_unlock(&chapters_mutex);
+}
+
+static int64_t chapter_ms(int64_t time, AVRational time_base, int64_t origin_us)
+{
+    int64_t us = av_rescale_q_rnd(time, time_base, AV_TIME_BASE_Q, AV_ROUND_DOWN);
+
+    us = av_sat_sub64(us, origin_us);
+    return us > 0 ? us / 1000 : 0;
+}
+
+/* --cover <path>: export embedded cover (ID3 APIC, FLAC/Ogg picture, MP4 covr,
+ * Matroska cover attachment) raw to /tmp without decoding or touching video0. */
+#define COVER_MAX_SIZE (4 * 1024 * 1024)
+static char *g_cover_path = NULL;
+
+int cover_path_set(const char *path)
+{
+    av_freep(&g_cover_path);
+    if (!path || !path[0])
+        return -1;
+    if (strncmp(path, "/tmp/", 5) != 0 || path[5] == '\0' || strstr(path, "..") != NULL)
+    {
+        ffmpeg_err("invalid cover path (must be inside /tmp): %s\n", path);
+        return -1;
+    }
+    size_t len = strlen(path);
+    if (path[len - 1] == '/')
+        return -1;
+    g_cover_path = av_strdup(path);
+    if (!g_cover_path)
+    {
+        ffmpeg_err("cannot allocate the cover path\n");
+        return -1;
+    }
+    return 0;
+}
+
+static void cover_cleanup(void)
+{
+    if (g_cover_path)
+    {
+        if (unlink(g_cover_path) && errno != ENOENT)
+            ffmpeg_err("cannot remove cover %s: %s\n", g_cover_path, strerror(errno));
+    }
+}
+
+/* Validate basic JPEG (SOI + EOI) or PNG (signature + IHDR + IEND) structure
+ * without decoding the image. Rejects truncated or non-image payloads. */
+static const char *cover_type(const uint8_t *data, int size)
+{
+    if (!data || size < 32)
+        return "bin";
+    if (data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF)
+    {
+        int start = size > 4096 ? size - 4096 : 3;
+        for (int i = size - 2; i >= start; --i)
+        {
+            if (data[i] == 0xFF && data[i + 1] == 0xD9)
+                return "jpeg";
+        }
+        return "bin";
+    }
+    if (size >= 33 && !memcmp(data, "\x89PNG\r\n\x1a\n", 8) && !memcmp(data + 12, "IHDR", 4))
+    {
+        int start = size > 64 ? size - 64 : 16;
+        for (int i = size - 4; i >= start; --i)
+        {
+            if (!memcmp(data + i, "IEND", 4))
+                return "png";
+        }
+        return "bin";
+    }
+    return "bin";
+}
+
+/* Prefer front cover: ID3v2/FLAC picture type 3 or Matroska cover.* filename */
+static int cover_front(AVStream *stream)
+{
+    AVDictionaryEntry *tag = av_dict_get(stream->metadata, "comment", NULL, 0);
+    if (tag && !strcasecmp(tag->value, "Cover (front)"))
+        return 1;
+    tag = av_dict_get(stream->metadata, "filename", NULL, 0);
+    return tag && !strncasecmp(tag->value, "cover", 5);
+}
+
+/* Write to a PID-unique temp file and rename atomically into place. */
+static int cover_write(const char *path, const uint8_t *data, int size)
+{
+    char tmp[512];
+    int nlen = snprintf(tmp, sizeof(tmp), "%s.%d.tmp", path, (int)getpid());
+    const uint8_t *p = data;
+    size_t left = (size_t)size;
+    int fd, err = 0;
+    if (nlen <= 0 || (size_t)nlen >= sizeof(tmp))
+        return AVERROR(ENAMETOOLONG);
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        err = errno;
+    else
+        (void)fchmod(fd, 0644);
+    while (fd >= 0 && left)
+    {
+        ssize_t n = write(fd, p, left);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+        {
+            err = n < 0 ? errno : EIO;
+            break;
+        }
+        p += n;
+        left -= (size_t)n;
+    }
+    if (fd >= 0 && close(fd) && !err)
+        err = errno;
+    if (fd >= 0 && !err && rename(tmp, path))
+        err = errno;
+    if (fd >= 0 && err)
+        unlink(tmp);
+    if (err)
+        ffmpeg_err("cannot write the cover to %s: %s\n", path, strerror(err));
+    return err ? AVERROR(err) : 0;
+}
+
+static void cover_export(void)
+{
+    const uint8_t *data = NULL;
+    const char *ctype = NULL;
+    int size = 0, width = 0, height = 0, best = 0;
+    uint32_t c;
+    unsigned int i;
+    if (!g_cover_path)
+        return;
+    for (c = 0; c < IPTV_AV_CONTEXT_MAX_NUM && avContextTab[c]; c++)
+    {
+        AVFormatContext *av = avContextTab[c];
+        for (i = 0; i < av->nb_streams; i++)
+        {
+            AVStream *stream = av->streams[i];
+            AVCodecParameters *par = get_codecpar(stream);
+            const uint8_t *d;
+            const char *t;
+            int s, score;
+            if (stream->disposition & AV_DISPOSITION_ATTACHED_PIC)
+            {
+                d = stream->attached_pic.data;
+                s = stream->attached_pic.size;
+                score = 2 + cover_front(stream);
+            }
+            else if (par->codec_type == AVMEDIA_TYPE_ATTACHMENT && cover_front(stream))
+            {
+                d = par->extradata;
+                s = par->extradata_size;
+                score = 1;
+            }
+            else
+                continue;
+            if (!d || s <= 0 || score <= best)
+                continue;
+            if (s > COVER_MAX_SIZE)
+            {
+                ffmpeg_err("cover of stream %u: %d bytes, more than %d, not written\n", i, s, COVER_MAX_SIZE);
+                continue;
+            }
+            t = cover_type(d, s);
+            if (!strcmp(t, "bin"))
+            {
+                ffmpeg_err("cover of stream %u: invalid or corrupt image data (%d bytes), skipped\n", i, s);
+                continue;
+            }
+            best = score;
+            data = d;
+            ctype = t;
+            size = s;
+            width = par->codec_type == AVMEDIA_TYPE_VIDEO && par->width > 0 ? par->width : 0;
+            height = par->codec_type == AVMEDIA_TYPE_VIDEO && par->height > 0 ? par->height : 0;
+        }
+    }
+    if (data && cover_write(g_cover_path, data, size) == 0)
+    {
+        char escFile[600];
+        strncpy(escFile, jsonEscapeMeta(g_cover_path), sizeof(escFile) - 1);
+        escFile[sizeof(escFile) - 1] = '\0';
+        E2iSendMsg("{\"cover\":{\"file\":\"%s\",\"type\":\"%s\",\"w\":%d,\"h\":%d,\"size\":%d}}\n",
+                   escFile, ctype, width, height, size);
+        return;
+    }
+    cover_cleanup();
+    E2iSendMsg("{\"cover\":{}}\n");
+}
+
+static void chapters_take(const AVFormatContext *avContext)
+{
+    ContainerChapter_t *list = NULL;
+    int32_t count = 0;
+    unsigned int i;
+    int64_t origin_us;
+
+    chapters_free();
+    if (!avContext || !avContext->nb_chapters || !avContext->chapters)
+        return;
+    origin_us = avContext->start_time != AV_NOPTS_VALUE ? avContext->start_time : 0;
+    if (avContext->nb_chapters > INT32_MAX / sizeof(*list))
+        return;
+    list = calloc(avContext->nb_chapters, sizeof(*list));
+    if (!list)
+    {
+        ffmpeg_err("out of memory for %u chapters\n", avContext->nb_chapters);
+        return;
+    }
+    for (i = 0; i < avContext->nb_chapters; ++i)
+    {
+        const AVChapter *ch = avContext->chapters[i];
+        const AVDictionaryEntry *title;
+
+        if (!ch || ch->start == AV_NOPTS_VALUE || ch->time_base.num <= 0 || ch->time_base.den <= 0)
+            continue;
+        title = av_dict_get(ch->metadata, "title", NULL, 0);
+        list[count].title = strdup(title && title->value ? title->value : "");
+        if (!list[count].title)
+            break;
+        list[count].start_ms = chapter_ms(ch->start, ch->time_base, origin_us);
+        if (ch->end == AV_NOPTS_VALUE || ch->end < ch->start)
+            list[count].end_ms = list[count].start_ms;
+        else
+            list[count].end_ms = chapter_ms(ch->end, ch->time_base, origin_us);
+        list[count].index = (int32_t)i;
+        count += 1;
+    }
+    qsort(list, count, sizeof(*list), compare_chapters);
+    ffmpeg_printf(10, "%d chapters\n", count);
+
+    pthread_mutex_lock(&chapters_mutex);
+    chapters = list;
+    chaptersCount = count;
+    pthread_mutex_unlock(&chapters_mutex);
+}
+
+int32_t container_ffmpeg_chapters(void (*fn)(void *opaque, int32_t id, const ContainerChapter_t *chapter), void *opaque)
+{
+    int32_t i;
+    int32_t count;
+
+    pthread_mutex_lock(&chapters_mutex);
+    count = chaptersCount;
+    for (i = 0; fn && i < count; ++i)
+        fn(opaque, i, &chapters[i]);
+    pthread_mutex_unlock(&chapters_mutex);
+    return count;
 }
 
 int32_t container_ffmpeg_init(Context_t *context, PlayFiles_t *playFilesNames)
@@ -5067,7 +6521,12 @@ int32_t container_ffmpeg_init(Context_t *context, PlayFiles_t *playFilesNames)
     latest_pts_publish();
     audio_live_reset();
     isContainerRunning = 1;
+    chapters_take(avContextTab[0]);
     res = container_ffmpeg_update_tracks(context, playFilesNames->szFirstFile, 1);
+    if (res == cERR_CONTAINER_FFMPEG_NO_ERROR)
+    {
+        cover_export();
+    }
     g_hls_await_audio = (res == 0 && avContextTab[0] && avContextTab[0]->iformat &&
                          !strncmp(avContextTab[0]->iformat->name, "hls", 3) &&
                          !context->playback->isAudio) ? 1 : 0;
@@ -5526,7 +6985,8 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
                 int64_t bandwidth;
                 int64_t res;
 
-                if (par->codec_type != AVMEDIA_TYPE_VIDEO || par->width <= 0)
+                if (par->codec_type != AVMEDIA_TYPE_VIDEO || par->width <= 0 ||
+                    (st->disposition & AV_DISPOSITION_ATTACHED_PIC))
                     continue;
 
                 if (par->codec_id == AV_CODEC_ID_H264 && (par->width > 1920 || par->height > 1080))
@@ -5660,6 +7120,11 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
             switch (get_codecpar(stream)->codec_type)
             {
             case AVMEDIA_TYPE_VIDEO:
+                if (stream->disposition & AV_DISPOSITION_ATTACHED_PIC)
+                {
+                    stream->discard = AVDISCARD_ALL;
+                    break;
+                }
                 ffmpeg_printf(10, "CODEC_TYPE_VIDEO %d\n", get_codecpar(stream)->codec_type);
                 // do not discard any stream from second context
                 stream->discard = 0 == cAVIdx ? AVDISCARD_ALL : AVDISCARD_DEFAULT; /* by default we discard all video streams */
@@ -5829,7 +7294,11 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
                         track.duration = (AV_NOPTS_VALUE == avContext->duration) ? 0 : (int64_t) avContext->duration / 1000;
                     }
                     
-                    if(!strncmp(encoding, "A_IPCM", 6) || !strncmp(encoding, "A_LPCM", 6))
+                    if (AudioTranscoderSetupTrack(&track, cAVIdx, stream, encoding, !initial ? currAudioTrack : NULL))
+                    {
+                        ffmpeg_printf(10, " Handle transcode = %d\n", track.transcode);
+                    }
+                    else if(!strncmp(encoding, "A_IPCM", 6) || !strncmp(encoding, "A_LPCM", 6))
                     {
                         track.inject_as_pcm = 1;
 
@@ -6482,7 +7951,11 @@ static int32_t container_ffmpeg_stop(Context_t *context)
         av_dict_free(&g_avio_opts);
     }
 
+    cover_cleanup();
+
     isContainerRunning = 0;
+    chapters_free();
+    context->playback->isDash = 0;
     avformat_network_deinit();
     ffmpeg_buf_free();
 
@@ -6515,20 +7988,160 @@ static int32_t container_ffmpeg_seek_bytes(off_t pos)
     return cERR_CONTAINER_FFMPEG_NO_ERROR;
 }
 
-static int32_t container_ffmpeg_seek(Context_t *context, int64_t sec, uint8_t absolute)
+#ifdef HAVE_KEYFRAME_TRICK
+/* Start, change or end the trick play: *arg is the speed, 0 ends it and
+ * returns the stream PTS of the last keyframe to go on from. */
+static int32_t container_ffmpeg_trick(Context_t *context, int64_t *arg)
+{
+    int32_t speed = (int32_t)*arg;
+    unsigned long long screen = 0;
+    Track_t *videoTrack = NULL;
+    int64_t nowUs;
+
+    if (speed)
+    {
+        context->manager->video->Command(context, MANAGER_GET_TRACK, &videoTrack);
+        /* the MPEG-4 part 2 and FLV converters write frames of their own */
+        if (!videoTrack || videoTrack->AVIdx != 0 || !videoTrack->stream ||
+            get_codecpar(videoTrack->stream)->codec_id == AV_CODEC_ID_MPEG4 ||
+            get_codecpar(videoTrack->stream)->codec_id == AV_CODEC_ID_FLV1)
+        {
+            ffmpeg_err("trick: no video track it can wind\n");
+            return cERR_CONTAINER_FFMPEG_ERR;
+        }
+        /* a live input has no keyframes ahead or behind to seek to */
+        if (!trickSpeed && (context->playback->isTSLiveMode || !avContextTab[0] ||
+                            avContextTab[0]->duration == AV_NOPTS_VALUE || avContextTab[0]->duration <= 0))
+        {
+            ffmpeg_err("trick: an input without a length is not wound\n");
+            return cERR_CONTAINER_FFMPEG_ERR;
+        }
+        /* a server that sends data from before the range: see trick_landing() */
+        if (trickUnwindable)
+        {
+            ffmpeg_err("trick: the server of this input does not send the ranges asked for, it is not wound\n");
+            return cERR_CONTAINER_FFMPEG_ERR;
+        }
+        if (context->output->Command(context, OUTPUT_PTS, &screen) < 0 || !screen)
+        {
+            if (!trickSpeed)
+            {
+                ffmpeg_err("trick: no picture on screen yet\n");
+                return cERR_CONTAINER_FFMPEG_ERR;
+            }
+            screen = (unsigned long long)trickOutPts;
+        }
+    }
+    else if (trickSpeed)
+    {
+        /* the end: the keyframe on screen, which can be a step behind the
+         * last one read */
+        context->output->Command(context, OUTPUT_PTS, &screen);
+    }
+
+    __atomic_add_fetch(&trickCmdWaiting, 1, __ATOMIC_SEQ_CST);
+    getMutex_wr(__FILE__, __FUNCTION__,__LINE__);
+    __atomic_sub_fetch(&trickCmdWaiting, 1, __ATOMIC_SEQ_CST);
+    nowUs = av_gettime_relative();
+    if (speed)
+    {
+        int64_t out = (int64_t)(screen & 0x1FFFFFFFFULL);
+        int64_t pos = -1;
+        int nextMiss = 0;
+
+        if (trickSpeed)
+        {
+            int64_t shownPos = -1;
+            int64_t shownPosPts = INVALID_PTS_VALUE;
+            int64_t shownPts = trick_shown_key(out, &shownPos, &shownPosPts);
+            int sameDir = (trickSpeed > 0) == (speed > 0);
+            int keepAhead = sameDir && trickKeyPts != INVALID_PTS_VALUE &&
+                            (speed > 0 ? trickKeyPts > shownPts : trickKeyPts < shownPts);
+            if (keepAhead)
+            {
+                /* Bereits geladener Keyframe in gleicher Spulrichtung behalten,
+                 * samt passender Byte-Position fuer Byte-Seek und trick_shown_reset(). */
+                trickAnchorPts = trickKeyPts;
+                pos = trickKeyPos;
+                nextMiss = trickMiss;
+                if (abs(speed) >= abs(trickSpeed) * 2 && nextMiss > 0)
+                    nextMiss--;
+            }
+            else
+            {
+                trickAnchorPts = trickKeyPts = shownPts;
+                pos = shownPos;
+                trickKeyPosPts = shownPosPts;
+            }
+        }
+        else
+        {
+            trickAnchorPts = trickKeyPts = out;
+            trickKeyPosPts = INVALID_PTS_VALUE;
+            pos = read_key_find(out, &trickKeyPosPts);
+            trickHttp = trick_http_input(avContextTab[0]);
+            trickUseBytes = trickHttp && trick_bytes_ok(avContextTab[0]);
+        }
+        trickBasePts = trickOutPts = out;
+        trickKeyPos = pos;
+        trick_shown_reset(trickAnchorPts, pos, trickKeyPosPts);
+        /* what is queued plays in real time, or at the old speed */
+        context->output->Command(context, OUTPUT_CLEAR, NULL);
+        trickSpeed = speed;
+        trickStartUs = nowUs;
+        trickDueUs = 0;
+        trickMiss = nextMiss;
+        trickMissRun = 0;
+        trickFirst = true;
+        trickStep = true;
+        trickSought = false;
+        trickCheckUs = AV_NOPTS_VALUE;
+        trickHold = false;
+    }
+    else
+    {
+        *arg = trickSpeed ? trick_shown_key((int64_t)(screen & 0x1FFFFFFFFULL), NULL, NULL) : INVALID_PTS_VALUE;
+        trickSpeed = 0;
+        trickStep = false;
+        trickSought = false;
+        trickCheckUs = AV_NOPTS_VALUE;
+        /* the seek to the picture on screen comes next */
+        trickHold = *arg != INVALID_PTS_VALUE;
+        trickHoldUs = nowUs + 2000000LL;
+    }
+    releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+    ffmpeg_printf(10, "trick: speed %d from %"PRId64" (screen %llu)\n", speed,
+                  speed ? trickAnchorPts : *arg, screen);
+    return cERR_CONTAINER_FFMPEG_NO_ERROR;
+}
+
+static int32_t container_ffmpeg_trick_pts(int64_t *pts)
+{
+    if (!trickSpeed)
+    {
+        return cERR_CONTAINER_FFMPEG_ERR;
+    }
+    int64_t key = trick_shown_key(*pts & 0x1FFFFFFFFLL, NULL, NULL);
+    *pts = key < 0 ? 0 : key;
+    return cERR_CONTAINER_FFMPEG_NO_ERROR;
+}
+#endif
+
+static int32_t container_ffmpeg_seek_us(Context_t *context, int64_t offset_us, uint8_t absolute, bool after)
 {
     Track_t *videoTrack = NULL;
     Track_t *audioTrack = NULL;
     Track_t *current = NULL;
     /* Muss auf Funktionsebene (nicht im folgenden if-Block) stehen und VOR
-     * jeder Verrechnung von sec ausgewertet werden: ein relativer 0-Sekunden-
-     * Seek ist der interne Flush bei Ton-/Untertitelspurwechsel (siehe
+     * jeder Verrechnung ausgewertet werden: ein relativer 0-Sekunden-Seek
+     * ist der interne Flush bei Ton-/Untertitelspurwechsel (siehe
      * g_is_zero_seek weiter unten), kein echter Zeitsprung. */
-    bool is_relative_zero = (!absolute && sec == 0);
+    bool is_relative_zero = (!absolute && offset_us == 0);
+    int64_t target_us = offset_us;
 
     if (!absolute)
     {
-        ffmpeg_printf(10, "seeking %"PRId64" sec\n", sec);
+        ffmpeg_printf(10, "seeking %"PRId64" us\n", offset_us);
 
         int64_t length = 0;
 
@@ -6543,9 +8156,6 @@ static int32_t container_ffmpeg_seek(Context_t *context, int64_t sec, uint8_t ab
         }
         int64_t cur_sec = currPts / 90000;
 
-//        ffmpeg_err("cur_sec = %lld\n", (long long) cur_sec);
-//        ffmpeg_err("length = %lld\n", (long long) length);
-
         /* 
          * - 0s relative seek is used when switching subtitle or audio tracks to properly flush/reload queues
          * - in some types of live streams this can result in hang or seek behind the end of the stream
@@ -6553,19 +8163,19 @@ static int32_t container_ffmpeg_seek(Context_t *context, int64_t sec, uint8_t ab
          * - in these cases just ignore seek command
          */
 
-        if (sec == 0 && cur_sec > length)
+        if (is_relative_zero && cur_sec > length)
         {
             ffmpeg_err("sec = 0 ignoring\n");
             return cERR_CONTAINER_FFMPEG_ERR;
         }
 
-        sec += cur_sec;
+        target_us = cur_sec * AV_TIME_BASE + offset_us;
     }
     
-    ffmpeg_printf(10, "goto %"PRId64" sec\n", sec);
-    if (sec < 0)
+    ffmpeg_printf(10, "goto %"PRId64" us\n", target_us);
+    if (target_us < 0)
     {
-        sec = 0;
+        target_us = 0;
     }
     
     context->manager->video->Command(context, MANAGER_GET_TRACK, &videoTrack);
@@ -6591,13 +8201,34 @@ static int32_t container_ffmpeg_seek(Context_t *context, int64_t sec, uint8_t ab
     }
 
     getSeekMutex();
-    g_seek_target_seconds = sec * AV_TIME_BASE;
+    g_seek_target_seconds = target_us;
     g_is_zero_seek = is_relative_zero;
+    g_seek_after = after;
     g_do_seek_target_seconds = true;
     g_stamp = (void *)(uintptr_t)PlaybackStampGet(context);
     releaseSeekMutex();
 
     return cERR_CONTAINER_FFMPEG_NO_ERROR;
+}
+
+static int32_t container_ffmpeg_seek(Context_t *context, int64_t sec, uint8_t absolute)
+{
+    if (sec > INT64_MAX / AV_TIME_BASE || sec < INT64_MIN / AV_TIME_BASE)
+    {
+        ffmpeg_err("seek target is out of range\n");
+        return cERR_CONTAINER_FFMPEG_ERR;
+    }
+    return container_ffmpeg_seek_us(context, sec * AV_TIME_BASE, absolute, false);
+}
+
+static int32_t container_ffmpeg_seek_ms(Context_t *context, int64_t ms, bool after)
+{
+    if (ms > INT64_MAX / 1000 || ms < INT64_MIN / 1000)
+    {
+        ffmpeg_err("seek target is out of range\n");
+        return cERR_CONTAINER_FFMPEG_ERR;
+    }
+    return container_ffmpeg_seek_us(context, ms * 1000, 1, after);
 }
 
 static int32_t container_ffmpeg_get_length(Context_t *context, int64_t *length) 
@@ -6868,6 +8499,10 @@ static int32_t container_ffmpeg_update_duration(Context_t *context)
             {
                 case AVMEDIA_TYPE_VIDEO:
                 {
+                    if (stream->disposition & AV_DISPOSITION_ATTACHED_PIC)
+                    {
+                        break;
+                    }
                     ffmpeg_printf(10, "Requesting video track\n");
                     context->manager->video->Command(context, MANAGER_GET_TRACK, &track);
 
@@ -6995,6 +8630,28 @@ static int32_t Command(void  *_context, ContainerCmd_t command, void *argument)
         ret = container_ffmpeg_seek(context, (int64_t)*((int64_t*)argument), -1);
         break;
     }
+    case CONTAINER_SEEK_ABS_MS:
+    {
+        ret = container_ffmpeg_seek_ms(context, *((int64_t*)argument), false);
+        break;
+    }
+    case CONTAINER_SEEK_ABS_MS_AFTER:
+    {
+        ret = container_ffmpeg_seek_ms(context, *((int64_t*)argument), true);
+        break;
+    }
+#ifdef HAVE_KEYFRAME_TRICK
+    case CONTAINER_TRICK:
+    {
+        ret = container_ffmpeg_trick(context, (int64_t *)argument);
+        break;
+    }
+    case CONTAINER_TRICK_PTS:
+    {
+        ret = container_ffmpeg_trick_pts((int64_t *)argument);
+        break;
+    }
+#endif
     case CONTAINER_LENGTH: 
     {
         int64_t length = 0;

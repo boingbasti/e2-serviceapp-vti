@@ -6,14 +6,20 @@
 // Verhalten zu aendern.
 #define _LARGEFILE64_SOURCE
 #include "Python.h"
+#include "frameobject.h"
+#include <fstream>
 #include <sstream>
 #include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <cstring>
 #include <list>
+#include <set>
+#include <time.h>
 #include <unistd.h>
 #include <strings.h>
 #include <endian.h>
+#include <sys/stat.h>
 #include <netinet/in.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -47,12 +53,28 @@ namespace sigc {
 #include <dvbsi++/event_information_section.h>
 #endif
 #include <lib/gui/esubtitle.h>
+#include <lib/gdi/epng.h>
 #include <lib/dvb/idvb.h>
 
 #include "serviceapp.h"
 #include "gstplayer.h"
 #include "exteplayer3.h"
 #include "serviceapprecord.h"
+
+/* Compile-Zeit-ABI-Pruefung fuer eDVBSubtitleRegion und eDVBSubtitlePage
+ * (Werte per Disassembly von eSubtitleWidget::setPage gegen VTi 15 ARM,
+ * VTi 15 MIPS und VTi 16 ARM verifiziert). */
+typedef char abi_check_dvb_region_size[sizeof(eDVBSubtitleRegion) == 24 ? 1 : -1];
+typedef char abi_check_dvb_region_pos[offsetof(eDVBSubtitleRegion, m_position) == 16 ? 1 : -1];
+#if defined(_GLIBCXX_USE_CXX11_ABI) && _GLIBCXX_USE_CXX11_ABI == 0
+typedef char abi_check_dvb_page_size[sizeof(eDVBSubtitlePage) == 24 ? 1 : -1];
+typedef char abi_check_dvb_page_time[offsetof(eDVBSubtitlePage, m_show_time) == 8 ? 1 : -1];
+typedef char abi_check_dvb_page_disp[offsetof(eDVBSubtitlePage, m_display_size) == 16 ? 1 : -1];
+#else
+typedef char abi_check_dvb_page_size[sizeof(eDVBSubtitlePage) == 32 ? 1 : -1];
+typedef char abi_check_dvb_page_time[offsetof(eDVBSubtitlePage, m_show_time) == 16 ? 1 : -1];
+typedef char abi_check_dvb_page_disp[offsetof(eDVBSubtitlePage, m_display_size) == 24 ? 1 : -1];
+#endif
 
 /* eerror.h declares "extern int debugLvl;" for the eDebug()/eLog() macros (checked
    inline on every call when built with -DDEBUG), but the real enigma2 binary does not
@@ -164,6 +186,216 @@ static eServiceAppOptions g_ServiceAppOptionsUser;
 
 static const std::string gReplaceServiceMP3Path = eEnv::resolve("$sysconfdir/enigma2/serviceapp_replaceservicemp3");
 static const bool gReplaceServiceMP3 = ( access( gReplaceServiceMP3Path.c_str(), F_OK ) != -1 );
+
+static pthread_mutex_t s_audio_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+static bool s_audio_cache_loaded = false;
+static std::map<std::string, int> s_audio_cache_map;
+static std::list<std::string> s_audio_cache_order;
+static const size_t kMaxAudioCacheEntries = 500;
+
+static std::string audioCacheFilePath()
+{
+	return eEnv::resolve("$sysconfdir/enigma2/serviceapp_audiocache");
+}
+
+static bool isCalledFromPythonFunc(const char *funcName, const char *fileSubstr)
+{
+	bool found = false;
+	PyGILState_STATE gstate = PyGILState_Ensure();
+	PyFrameObject *frame = PyEval_GetFrame();
+	for (int depth = 0; frame && depth < 12; frame = frame->f_back, ++depth)
+	{
+		if (!frame->f_code)
+			continue;
+		PyObject *nameObj = frame->f_code->co_name;
+		if (!nameObj || !PyString_Check(nameObj))
+			continue;
+		if (strcmp(PyString_AS_STRING(nameObj), funcName) != 0)
+			continue;
+		if (!fileSubstr)
+		{
+			found = true;
+			break;
+		}
+		PyObject *fileObj = frame->f_code->co_filename;
+		if (fileObj && PyString_Check(fileObj) && strstr(PyString_AS_STRING(fileObj), fileSubstr))
+		{
+			found = true;
+			break;
+		}
+	}
+	PyGILState_Release(gstate);
+	return found;
+}
+
+static pts_t getEmcJumpMarginPts()
+{
+	pts_t margin = 108000000LL; /* EMC-Default: 20 Minuten */
+	PyGILState_STATE gstate = PyGILState_Ensure();
+	PyObject *mod = PyImport_ImportModule("Components.config");
+	if (mod)
+	{
+		PyObject *cfg = PyObject_GetAttrString(mod, "config");
+		PyObject *rec = cfg ? PyObject_GetAttrString(cfg, "recording") : NULL;
+		PyObject *mb = rec ? PyObject_GetAttrString(rec, "margin_before") : NULL;
+		PyObject *val = mb ? PyObject_GetAttrString(mb, "value") : NULL;
+		if (val && (PyInt_Check(val) || PyLong_Check(val)))
+		{
+			long mins = PyLong_AsLong(val);
+			if (mins > 0)
+				margin = (pts_t)mins * 60LL * 90000LL * 2LL;
+		}
+		Py_XDECREF(val);
+		Py_XDECREF(mb);
+		Py_XDECREF(rec);
+		Py_XDECREF(cfg);
+		Py_DECREF(mod);
+	}
+	if (PyErr_Occurred())
+		PyErr_Clear();
+	PyGILState_Release(gstate);
+	return margin;
+}
+
+static bool isAudioUseCacheEnabled()
+{
+	bool enabled = true;
+	PyGILState_STATE gstate = PyGILState_Ensure();
+	PyObject *mod = PyImport_ImportModule("Components.config");
+	if (mod)
+	{
+		PyObject *cfg = PyObject_GetAttrString(mod, "config");
+		PyObject *al = cfg ? PyObject_GetAttrString(cfg, "autolanguage") : NULL;
+		PyObject *uc = al ? PyObject_GetAttrString(al, "audio_usecache") : NULL;
+		PyObject *val = uc ? PyObject_GetAttrString(uc, "value") : NULL;
+		if (val)
+			enabled = (PyObject_IsTrue(val) == 1);
+		Py_XDECREF(val);
+		Py_XDECREF(uc);
+		Py_XDECREF(al);
+		Py_XDECREF(cfg);
+		Py_DECREF(mod);
+	}
+	if (PyErr_Occurred())
+		PyErr_Clear();
+	PyGILState_Release(gstate);
+	return enabled;
+}
+
+static void loadAudioTrackCacheLocked()
+{
+	if (s_audio_cache_loaded)
+		return;
+	s_audio_cache_loaded = true;
+	std::ifstream f(audioCacheFilePath().c_str());
+	if (!f.is_open())
+		return;
+	std::string line;
+	while (std::getline(f, line))
+	{
+		size_t tab = line.find('\t');
+		if (tab == std::string::npos || tab == 0 || tab + 1 >= line.size())
+			continue;
+		int track = atoi(line.substr(0, tab).c_str());
+		if (track < 0 || track > 255)
+			continue;
+		std::string key = line.substr(tab + 1);
+		while (!key.empty() && (key[key.size() - 1] == '\r' || key[key.size() - 1] == '\n'))
+			key.erase(key.size() - 1);
+		if (key.empty())
+			continue;
+		if (s_audio_cache_map.find(key) == s_audio_cache_map.end())
+		{
+			if (s_audio_cache_order.size() >= kMaxAudioCacheEntries)
+			{
+				s_audio_cache_map.erase(s_audio_cache_order.front());
+				s_audio_cache_order.pop_front();
+			}
+			s_audio_cache_order.push_back(key);
+		}
+		s_audio_cache_map[key] = track;
+	}
+}
+
+static int lookupCachedAudioTrack(const std::string &key)
+{
+	if (key.empty())
+		return -1;
+	pthread_mutex_lock(&s_audio_cache_mutex);
+	loadAudioTrackCacheLocked();
+	std::map<std::string, int>::const_iterator it = s_audio_cache_map.find(key);
+	int result = (it != s_audio_cache_map.end()) ? it->second : -1;
+	pthread_mutex_unlock(&s_audio_cache_mutex);
+	return result;
+}
+
+static void storeCachedAudioTrack(const std::string &key, int track)
+{
+	if (key.empty() || track < 0 || track > 255)
+		return;
+	pthread_mutex_lock(&s_audio_cache_mutex);
+	loadAudioTrackCacheLocked();
+	std::map<std::string, int>::iterator it = s_audio_cache_map.find(key);
+	if (it != s_audio_cache_map.end() && it->second == track)
+	{
+		pthread_mutex_unlock(&s_audio_cache_mutex);
+		return;
+	}
+	if (it != s_audio_cache_map.end())
+		s_audio_cache_order.remove(key);
+	else if (s_audio_cache_order.size() >= kMaxAudioCacheEntries)
+	{
+		s_audio_cache_map.erase(s_audio_cache_order.front());
+		s_audio_cache_order.pop_front();
+	}
+	s_audio_cache_order.push_back(key);
+	s_audio_cache_map[key] = track;
+
+	std::string path = audioCacheFilePath();
+	std::string tmp = path + ".tmp";
+	FILE *fp = fopen(tmp.c_str(), "w");
+	if (fp)
+	{
+		bool ok = true;
+		for (std::list<std::string>::const_iterator lit = s_audio_cache_order.begin();
+		     lit != s_audio_cache_order.end(); ++lit)
+		{
+			std::map<std::string, int>::const_iterator mit = s_audio_cache_map.find(*lit);
+			if (mit != s_audio_cache_map.end())
+			{
+				if (fprintf(fp, "%d\t%s\n", mit->second, lit->c_str()) < 0)
+					ok = false;
+			}
+		}
+		if (fclose(fp) != 0)
+			ok = false;
+		if (ok)
+			rename(tmp.c_str(), path.c_str());
+		else
+			unlink(tmp.c_str());
+	}
+	pthread_mutex_unlock(&s_audio_cache_mutex);
+}
+
+static std::string buildAudioCacheKey(const eServiceReference &ref)
+{
+	if (ref.path.find("://") == std::string::npos || ref.path.compare(0, 7, "file://") == 0)
+		return "";
+	std::string clean = Url(ref.path).url();
+	std::string sanitized;
+	sanitized.reserve(clean.size());
+	for (size_t i = 0; i < clean.size(); i++)
+	{
+		unsigned char c = (unsigned char)clean[i];
+		if (c != '\r' && c != '\n' && c != '\t')
+			sanitized.push_back((char)c);
+	}
+	if (sanitized.empty())
+		return "";
+	std::ostringstream oss;
+	oss << ref.type << ":" << sanitized;
+	return oss.str();
+}
 
 // Workaround fuer einen VTi-eigenen Anzeigefehler (Components/Converter/ServiceName.py):
 // VTi nimmt an, jeder Service mit gesetztem Pfad, fuer den die statische getEvent()-
@@ -341,7 +573,7 @@ RESULT eServiceOfflineOperations::reindex()
 
 RESULT eServiceFactoryApp::play(const eServiceReference &ref, ePtr<iPlayableService> &ptr)
 {
-	SALOG("play() called type=%d path=%s", ref.type, ref.path.c_str());
+	SALOG("play() called type=%d path=%s", ref.type, redactUrlForLog(ref.path).c_str());
 	ptr = new eServiceApp(ref);
 	SALOG("play() done ptr=%p", (void*)ptr.operator->());
 	return 0;
@@ -349,8 +581,15 @@ RESULT eServiceFactoryApp::play(const eServiceReference &ref, ePtr<iPlayableServ
 
 RESULT eServiceFactoryApp::record(const eServiceReference &ref, ePtr<iRecordableService> &ptr)
 {
-	SALOG("record() called type=%d path=%s", ref.type, ref.path.c_str());
-	ptr = eServiceAppRecord::getOrCreate(ref);
+	SALOG("record() called type=%d path=%s", ref.type, redactUrlForLog(ref.path).c_str());
+	// Jeder Aufruf bekommt ein eigenes Objekt, wie bei eDVBServiceRecord. VTis
+	// TimerSanityCheck holt sich bei jedem neuen Timer fuer alle anstehenden
+	// Timer simulierte Aufnahmen, und eNavigation::stopRecordService() ruft auf
+	// jeder davon stop() auf. Ein pro Referenz geteiltes Objekt wuerde dabei
+	// die echte, laufende Aufnahme beenden. Simulationen lassen sich hier nicht
+	// erkennen: record() erfaehrt nichts davon, und bei http/rtsp ueberspringt
+	// VTi das start(true).
+	ptr = new eServiceAppRecord(ref);
 	return 0;
 }
 
@@ -387,17 +626,51 @@ eServiceApp::eServiceApp(eServiceReference ref):
 	m_prev_subtitle_fps(1),
 	m_prev_decoder_time(-1),
 	m_decoder_time_valid_state(0),
+	m_graphic_shown(false),
+	m_pango_shown(false),
+	m_graphic_start_ms(0),
+	m_graphic_end_ms(0),
+	m_graphic_shown_at(0),
+	m_forced_only_pid(-1),
+	m_forced_only_active(false),
 	my_subtitle_sync_timer(0),
-	my_event_updated_info_timer(0)
+	my_event_updated_info_timer(0),
+	my_live_reconnect_timer(0),
+	my_live_check_timer(0)
 #ifdef HAVE_EPG
 	, my_nownext_timer(0),
 	m_event_now_raw(0),
 	m_event_next_raw(0)
 #endif
-	, m_cuesheet_changed(false),
+	, m_stopping(false),
+	m_player_started(false),
+	m_player_start_time(0),
+	m_live_reconnects(0),
+	m_clean_ends(0),
+	m_last_clean_end_ms(-1),
+	m_ffmpeg_reconnect(true),
+	m_not_live(false),
+	m_reconnected(false),
+	m_reconnect_subtitle(false),
+	m_reconnect_audio_track(-1),
+	m_reconnect_channel(STEREO),
+	m_cached_audio_track(-1),
+	m_max_position(0),
+	m_cuesheet_changed(false),
 	m_cutlist_enabled(0)
 {
-	SALOG("eServiceApp ctor: start path=%s", ref.path.c_str());
+	SALOG("eServiceApp ctor: start path=%s", redactUrlForLog(ref.path).c_str());
+	if (!isLocalFile())
+	{
+		m_audio_cache_key = buildAudioCacheKey(m_ref);
+		if (!m_audio_cache_key.empty() && isAudioUseCacheEnabled()
+				&& !getHeaders(m_ref.path).count("sapp_audio_id"))
+		{
+			m_cached_audio_track = lookupCachedAudioTrack(m_audio_cache_key);
+			if (m_cached_audio_track >= 0)
+				SALOG("audio cache: loaded track %d for %s", m_cached_audio_track, m_audio_cache_key.c_str());
+		}
+	}
 	SALOG("eServiceApp ctor: sizeof(time_t)=%zu sizeof(timespec)=%zu", sizeof(time_t), sizeof(timespec));
 	SALOG("eServiceApp ctor: sizeof(eServiceReference)=%zu offsetof_path=%zu", sizeof(eServiceReference), (size_t)&(((eServiceReference*)0)->path));
 	options = createOptions(ref);
@@ -427,6 +700,18 @@ eServiceApp::eServiceApp(eServiceReference ref):
 		SigC::bind(SigC::slot(&eServiceApp::s_signalEventUpdatedInfo), this));
 	SALOG("ctor: my_event_updated_info_timer connected");
 
+	my_live_reconnect_timer = eTimer::create(eApp);
+	initTimerMutex(my_live_reconnect_timer);
+	my_live_reconnect_timer->AddRef();
+	my_live_reconnect_timer->timeout.connect(
+		SigC::bind(SigC::slot(&eServiceApp::s_liveReconnect), this));
+
+	my_live_check_timer = eTimer::create(eApp);
+	initTimerMutex(my_live_check_timer);
+	my_live_check_timer->AddRef();
+	my_live_check_timer->timeout.connect(
+		SigC::bind(SigC::slot(&eServiceApp::s_checkLiveRestart), this));
+
 #ifdef HAVE_EPG
 	my_nownext_timer = eTimer::create(eApp);
 	initTimerMutex(my_nownext_timer);
@@ -448,6 +733,17 @@ eServiceApp::eServiceApp(eServiceReference ref):
 eServiceApp::~eServiceApp()
 {
 	SALOG("~eServiceApp: start");
+	m_stopping = true;
+	if (my_live_reconnect_timer) {
+		my_live_reconnect_timer->stop();
+		my_live_reconnect_timer->Release();
+		my_live_reconnect_timer = 0;
+	}
+	if (my_live_check_timer) {
+		my_live_check_timer->stop();
+		my_live_check_timer->Release();
+		my_live_check_timer = 0;
+	}
 	delete options;
 	SALOG("~eServiceApp: options deleted");
 	delete player;
@@ -509,7 +805,7 @@ void eServiceApp::fillSubservices()
 
         if (isM3U8Url(m_ref.path))
 	{
-		M3U8VariantsExplorer ve(m_ref.path, getHeaders(m_ref.path));
+		M3U8VariantsExplorer ve(m_ref.path, filterHttpHeaders(getHeaders(m_ref.path)));
 		m_subservice_vec = ve.getStreams(options->HLSAudioFilter);
 		if (m_subservice_vec.empty())
 		{
@@ -697,24 +993,243 @@ bool eServiceApp::isExternalTrack(const SubtitleTrack &track)
 	return (track.type == 2 && track.page_number == 4);
 }
 
+static void removeSubtitleFiles(const subtitleMessage &sub, const std::set<std::string> *keep = NULL)
+{
+	for (size_t i = 0; i < sub.images.size(); i++)
+	{
+		if (keep && keep->count(sub.images[i].file))
+			continue;
+		unlink(sub.images[i].file.c_str());
+	}
+}
+
+static int64_t monotonicMs()
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 void eServiceApp::pullSubtitles()
 {
 	std::queue<subtitleMessage> pulled;
 	player->getSubtitles(pulled);
-	eDebug("eServiceApp::pullSubtitles - pulling %d subtitles", pulled.size());
+	eDebug("eServiceApp::pullSubtitles - pulling %d subtitles", (int)pulled.size());
+	addSubtitles(pulled);
+	my_subtitle_sync_timer->start(1, true);
+}
+
+void eServiceApp::addSubtitles(std::queue<subtitleMessage> &pulled)
+{
 	while (!pulled.empty())
 	{
 		subtitleMessage sub = pulled.front();
-		m_embedded_subtitle_pages.insert(subtitle_pages_map_pair(sub.end_ms, sub));
+		if (sub.graphic)
+			addGraphicSubtitle(sub);
+		else
+			m_embedded_subtitle_pages.insert(subtitle_pages_map_pair(sub.end_ms, sub));
 		pulled.pop();
 	}
-	my_subtitle_sync_timer->start(1, true);
+}
+
+void eServiceApp::addGraphicSubtitle(const subtitleMessage &sub)
+{
+	std::set<std::string> files;
+	for (size_t i = 0; i < sub.images.size(); i++)
+		files.insert(sub.images[i].file);
+
+	std::vector<subtitleMessage> cut;
+	std::vector<bool> cut_shown;
+	for (subtitle_pages_map::iterator it = m_embedded_subtitle_pages.begin(); it != m_embedded_subtitle_pages.end();)
+	{
+		const subtitleMessage &m = it->second;
+		if (!m.graphic || m.start_ms > sub.start_ms || m.end_ms <= sub.start_ms)
+		{
+			++it;
+			continue;
+		}
+		bool shown = (m_prev_subtitle_message == &m);
+		if (m.start_ms == sub.start_ms)
+		{
+			removeSubtitleFiles(m, &files);
+			if (shown)
+				m_prev_subtitle_message = NULL;
+		}
+		else
+		{
+			subtitleMessage c = m;
+			c.end_ms = sub.start_ms;
+			c.duration_ms = c.end_ms - c.start_ms;
+			cut.push_back(c);
+			cut_shown.push_back(shown);
+		}
+		m_embedded_subtitle_pages.erase(it++);
+	}
+	for (size_t k = 0; k < cut.size(); k++)
+	{
+		std::pair<subtitle_pages_map::iterator, bool> r = m_embedded_subtitle_pages.insert(subtitle_pages_map_pair(cut[k].end_ms, cut[k]));
+		if (!r.second)
+		{
+			std::set<std::string> keep(files);
+			for (size_t i = 0; i < r.first->second.images.size(); i++)
+				keep.insert(r.first->second.images[i].file);
+			removeSubtitleFiles(cut[k], &keep);
+			if (cut_shown[k])
+				m_prev_subtitle_message = NULL;
+		}
+		else if (cut_shown[k])
+		{
+			m_prev_subtitle_message = &(r.first->second);
+		}
+	}
+
+	if (m_graphic_shown && m_graphic_start_ms <= sub.start_ms && m_graphic_end_ms > sub.start_ms)
+		m_graphic_end_ms = sub.start_ms;
+	if (sub.images.empty())
+		return;
+
+	subtitleMessage page = sub;
+	for (subtitle_pages_map::const_iterator it = m_embedded_subtitle_pages.begin(); it != m_embedded_subtitle_pages.end(); ++it)
+		if (it->second.graphic && it->second.start_ms > page.start_ms && it->second.start_ms < page.end_ms)
+			page.end_ms = it->second.start_ms;
+	page.duration_ms = page.end_ms - page.start_ms;
+	if (!m_embedded_subtitle_pages.insert(subtitle_pages_map_pair(page.end_ms, page)).second)
+	{
+		std::set<std::string> keep;
+		subtitle_pages_map::const_iterator other = m_embedded_subtitle_pages.find(page.end_ms);
+		for (size_t i = 0; i < other->second.images.size(); i++)
+			keep.insert(other->second.images[i].file);
+		removeSubtitleFiles(page, &keep);
+	}
+}
+
+void eServiceApp::removePastGraphicSubtitles(int32_t decoder_ms)
+{
+	if (decoder_ms <= 0)
+		return;
+	subtitle_pages_map::iterator end = m_embedded_subtitle_pages.lower_bound((uint32_t)decoder_ms);
+	for (subtitle_pages_map::iterator it = m_embedded_subtitle_pages.begin(); it != end;)
+	{
+		if (!it->second.graphic)
+		{
+			++it;
+			continue;
+		}
+		removeSubtitleFiles(it->second);
+		if (m_prev_subtitle_message == &(it->second))
+			m_prev_subtitle_message = NULL;
+		m_embedded_subtitle_pages.erase(it++);
+	}
+}
+
+void eServiceApp::showGraphicSubtitle(const subtitleMessage &sub)
+{
+	if (!m_subtitle_widget)
+		return;
+	eDVBSubtitlePage page;
+	page.m_show_time = (pts_t)sub.start_ms * 90;
+	page.m_display_size = eSize(EXT3_GRAPHIC_SUB_WIDTH, EXT3_GRAPHIC_SUB_HEIGHT);
+	for (size_t i = 0; i < sub.images.size(); i++)
+	{
+		ePtr<gPixmap> pixmap;
+		loadPNG(pixmap, sub.images[i].file.c_str(), 0);
+		if (!pixmap)
+		{
+			eWarning("eServiceApp::showGraphicSubtitle - cannot load %s", sub.images[i].file.c_str());
+			continue;
+		}
+		eDVBSubtitleRegion region;
+		region.m_pixmap = pixmap;
+		region.m_position = ePoint(sub.images[i].x, sub.images[i].y);
+		page.m_regions.push_back(region);
+	}
+	m_graphic_page = page;
+	m_subtitle_widget->setPage(m_graphic_page);
+	m_graphic_shown = true;
+	m_graphic_start_ms = sub.start_ms;
+	m_graphic_end_ms = sub.end_ms;
+	m_graphic_shown_at = monotonicMs();
+}
+
+void eServiceApp::hideGraphicSubtitle()
+{
+	if (m_graphic_shown && m_subtitle_widget)
+	{
+		eDVBSubtitlePage page;
+		page.m_show_time = 0;
+		page.m_display_size = eSize(EXT3_GRAPHIC_SUB_WIDTH, EXT3_GRAPHIC_SUB_HEIGHT);
+		m_subtitle_widget->setPage(page);
+	}
+	m_graphic_shown = false;
+	m_graphic_page = eDVBSubtitlePage();
+}
+
+void eServiceApp::hideTextSubtitle()
+{
+	if (m_pango_shown && m_subtitle_widget)
+	{
+		ePangoSubtitlePage page;
+		page.m_show_pts = 0;
+		page.m_timeout = 1;
+		m_subtitle_widget->setPage(page);
+	}
+	m_pango_shown = false;
+}
+
+void eServiceApp::discardQueuedSubtitles()
+{
+	std::queue<subtitleMessage> pulled;
+	player->getSubtitles(pulled);
+	for (; !pulled.empty(); pulled.pop())
+		if (pulled.front().graphic)
+			removeSubtitleFiles(pulled.front(), NULL);
+}
+
+void eServiceApp::updateGraphicSubtitle(int32_t decoder_ms, int32_t &next_timer)
+{
+	if (!m_graphic_shown)
+		return;
+	if (!m_subtitle_widget || decoder_ms > (int32_t)m_graphic_end_ms)
+	{
+		hideGraphicSubtitle();
+		return;
+	}
+	int64_t now = monotonicMs();
+	if (now - m_graphic_shown_at >= 5000)
+	{
+		m_subtitle_widget->setPage(m_graphic_page);
+		m_graphic_shown_at = now;
+	}
+	int32_t wait = (int32_t)(m_graphic_shown_at + 5000 - now);
+	if (!m_paused)
+		wait = std::min((int32_t)m_graphic_end_ms - decoder_ms + 1, wait);
+	if (wait < 10)
+		wait = 10;
+	if (next_timer == 0 || wait < next_timer)
+		next_timer = wait;
+}
+
+void eServiceApp::clearEmbeddedSubtitlePages(bool hide, const std::set<std::string> *keep)
+{
+	for (subtitle_pages_map::const_iterator it = m_embedded_subtitle_pages.begin(); it != m_embedded_subtitle_pages.end(); ++it)
+		if (it->second.graphic)
+			removeSubtitleFiles(it->second, keep);
+	m_embedded_subtitle_pages.clear();
+	m_prev_subtitle_message = NULL;
+	if (!hide)
+	{
+		m_graphic_shown = false;
+		m_pango_shown = false;
+	}
+	hideGraphicSubtitle();
+	hideTextSubtitle();
 }
 
 void eServiceApp::pushSubtitles()
 {
 	pts_t running_pts = 0;
-	int32_t next_timer = 0, decoder_ms, start_ms, end_ms, diff_start_ms, diff_end_ms;
+	int32_t next_timer = 0, decoder_ms = 0, start_ms, end_ms, diff_start_ms, diff_end_ms;
+	bool clock_ok = false;
 	subtitle_pages_map::const_iterator current;
 
 	int delay = eConfigManager::getConfigIntValue("config.subtitles.pango_subtitles_delay");
@@ -768,6 +1283,9 @@ void eServiceApp::pushSubtitles()
 		// eDebug("eServiceApp::pushSubtitles - push subtitles, clock stable");
 	}
 	decoder_ms = (running_pts - delay) / 90;
+	clock_ok = true;
+	if (m_subtitle_pages == &m_embedded_subtitle_pages)
+		removePastGraphicSubtitles(decoder_ms);
 
 	for (current = m_subtitle_pages->lower_bound(decoder_ms); current != m_subtitle_pages->end(); current++)
 	{
@@ -796,7 +1314,12 @@ void eServiceApp::pushSubtitles()
 			next_timer = 30;
 			goto exit;
 		}
-		if (m_subtitle_widget && !m_paused)
+		if (m_subtitle_widget && !m_paused && current->second.graphic)
+		{
+			m_prev_subtitle_message = &(current->second);
+			showGraphicSubtitle(current->second);
+		}
+		else if (m_subtitle_widget && !m_paused)
 		{
 			//eDebug("eServiceApp::pushSubtitles - current sub actual, show!");
 			m_prev_subtitle_message = &(current->second);
@@ -808,10 +1331,13 @@ void eServiceApp::pushSubtitles()
 			pango_page.m_timeout = end_ms - decoder_ms; // take late start into account
 
 			m_subtitle_widget->setPage(pango_page);
+			m_pango_shown = true;
 		}
 		//eDebug("eServiceApp::pushSubtitles - no next sub scheduled, check NEXT subtitle");
 	}
 exit:
+	if (clock_ok)
+		updateGraphicSubtitle(decoder_ms, next_timer);
 	if (next_timer == 0)
 	{
 		//eDebug("eServiceApp::pushSubtitles - next timer = 0, set default timer!");
@@ -834,6 +1360,28 @@ void eServiceApp::gotExtPlayerMessage(int message)
 	{
 		case PlayerMessage::start:
 			eDebug("eServiceApp::gotExtPlayerMessage - start");
+			m_player_started = true;
+			m_player_start_time = ::time(0);
+			{
+				/* Laenge aktiv anfordern, damit isLiveStream() nicht davon abhaengt,
+				 * ob die Oberflaeche getLength() aufruft. */
+				int length_ms = 0;
+				player->getLength(length_ms);
+			}
+			if (m_reconnected)
+			{
+				m_reconnected = false;
+				if (m_reconnect_channel != STEREO)
+				{
+					int ch = m_reconnect_channel;
+					m_reconnect_channel = STEREO;
+					player->audioSelectChannel(ch);
+				}
+				if (m_has_selected_subtitle_track && isExternalTrack(m_selected_subtitle_track) && m_subtitle_pages)
+				{
+					my_subtitle_sync_timer->start(1, true);
+				}
+			}
 			if (m_has_event_slot) m_event_slot(this, evUpdatedEventInfo);
 			if (m_has_event_slot) m_event_slot(this, evStart);
 			my_event_updated_info_timer->start(1000, true);
@@ -843,12 +1391,60 @@ void eServiceApp::gotExtPlayerMessage(int message)
 			break;
 		case PlayerMessage::stop:
 			eDebug("eServiceApp::gotExtPlayerMessage - stop");
-			// evEOF signals that end of file was reached and we
-			// could make operations like seek back or play again, 
-			// however when player signals stop, process
-			// has already ended, so there is no possibility to do so.
-			// This should be fixed on player's side so it doesn't end
-			// immediately but waits at the end for our input..
+			if (my_live_check_timer)
+				my_live_check_timer->stop();
+			if (m_not_live)
+			{
+				if (m_has_event_slot) m_event_slot(this, evEOF);
+				break;
+			}
+			if (!m_stopping && isLiveStream() && !isPermanentPlayerError())
+			{
+				static const int kReconnectDelaysSec[] = { 3, 5, 10, 20, 30, 30, 30, 30, 30, 30 };
+				static const int kMaxReconnects = sizeof(kReconnectDelaysSec) / sizeof(kReconnectDelaysSec[0]);
+
+				time_t played_sec = m_player_started ? (::time(0) - m_player_start_time) : 0;
+				if (played_sec >= 600)
+				{
+					m_clean_ends = 0;
+					m_last_clean_end_ms = -1;
+				}
+				if (played_sec >= 30)
+				{
+					m_live_reconnects = 0;
+				}
+				errorMessage err;
+				bool is_clean_end = m_player_started && (player->exitCode() == 0) && (player->getErrorMessage(err) != 0);
+				if (is_clean_end)
+				{
+					m_ffmpeg_reconnect = false;
+					int end_ms = -1;
+					if (player->getPlayPosition(end_ms) < 0)
+						end_ms = -1;
+					if (end_ms >= 30000 && m_last_clean_end_ms >= 0 && abs(end_ms - m_last_clean_end_ms) <= 3000)
+					{
+						SALOG("live reconnect: ended cleanly at %d s again (VOD without length), giving up", end_ms / 1000);
+						if (m_has_event_slot) m_event_slot(this, evEOF);
+						break;
+					}
+					m_last_clean_end_ms = end_ms;
+					if (++m_clean_ends > 3)
+					{
+						SALOG("live reconnect: ended cleanly %d times (VOD without length), giving up", m_clean_ends);
+						if (m_has_event_slot) m_event_slot(this, evEOF);
+						break;
+					}
+				}
+				if (m_live_reconnects < kMaxReconnects)
+				{
+					int delay_sec = kReconnectDelaysSec[m_live_reconnects];
+					m_live_reconnects++;
+					SALOG("live reconnect: scheduling attempt %d/%d in %d s", m_live_reconnects, kMaxReconnects, delay_sec);
+					my_live_reconnect_timer->start(delay_sec * 1000, true);
+					break;
+				}
+				SALOG("live reconnect: giving up after %d attempts", kMaxReconnects);
+			}
 			if (m_has_event_slot) m_event_slot(this, evEOF);
 			break;
 		case PlayerMessage::pause:
@@ -858,6 +1454,9 @@ void eServiceApp::gotExtPlayerMessage(int message)
 		case PlayerMessage::resume:
 			eDebug("eServiceApp::gotExtPlayerMessage - resume");
 			m_paused = false;
+			restoreCachedAudioTrack();
+			if (m_has_selected_subtitle_track && my_subtitle_sync_timer)
+				my_subtitle_sync_timer->start(1, true);
 			break;
 		case PlayerMessage::error:
 			eDebug("eServiceApp::gotExtPlayerMessage - error");
@@ -903,13 +1502,94 @@ void eServiceApp::gotExtPlayerMessage(int message)
 			 * zuerst leere Tonspurliste ist jetzt echt gefuellt, Infobar
 			 * soll Tonspurname/-codec neu abfragen. */
 			eDebug("eServiceApp::gotExtPlayerMessage - audioTrackChanged");
+			if (m_reconnect_audio_track > 0 && player->audioTrackCount() > m_reconnect_audio_track)
+			{
+				int track = m_reconnect_audio_track;
+				m_reconnect_audio_track = -1;
+				m_cached_audio_track = -1;
+				SALOG("live reconnect: restoring audio track %d", track);
+				player->audioSelectTrack(track);
+			}
+			else
+			{
+				restoreCachedAudioTrack();
+			}
 			if (m_has_event_slot) m_event_slot(this, evUpdatedInfo);
+			break;
+		}
+		case PlayerMessage::audioTracksChanged:
+		{
+			/* Fallback, falls a_l erst nach a_c eintrifft. */
+			if (m_reconnect_audio_track > 0 && player->hasCurrentAudio() && player->audioTrackCount() > m_reconnect_audio_track)
+			{
+				int track = m_reconnect_audio_track;
+				m_reconnect_audio_track = -1;
+				m_cached_audio_track = -1;
+				SALOG("live reconnect: restoring audio track %d (late a_l)", track);
+				player->audioSelectTrack(track);
+				if (m_has_event_slot) m_event_slot(this, evUpdatedInfo);
+			}
+			else if (player->hasCurrentAudio() && m_cached_audio_track >= 0)
+			{
+				restoreCachedAudioTrack();
+			}
+			break;
+		}
+		case PlayerMessage::subtitleTracksChanged:
+		{
+			/* Eingebettete Untertitel erst wiederherstellen, nachdem s_l eingetroffen
+			 * ist (bei PLAYBACK_PLAY ist mSubtitleStreams noch leer). */
+			if (m_reconnect_subtitle && m_has_selected_subtitle_track && isEmbeddedTrack(m_selected_subtitle_track))
+			{
+				int pid = m_selected_subtitle_track.pid;
+				if (pid >= 0 && pid < player->subtitleTrackCount())
+				{
+					m_reconnect_subtitle = false;
+					SALOG("live reconnect: restoring embedded subtitle track %d (forced_only=%d)",
+						pid, m_forced_only_active ? 1 : 0);
+					if (m_forced_only_active)
+						player->subtitleForcedOnly(true);
+					player->subtitleSelectTrack(pid);
+					m_subtitle_pages = &m_embedded_subtitle_pages;
+					my_subtitle_sync_timer->start(1, true);
+				}
+			}
 			break;
 		}
 		case PlayerMessage::subtitleAvailable:
 			eDebug("eServiceApp::gotExtPlayerMessage - subtitleAvailable");
 			if (m_has_selected_subtitle_track && isEmbeddedTrack(m_selected_subtitle_track))
 				pullSubtitles();
+			else
+				discardQueuedSubtitles();
+			break;
+		case PlayerMessage::subtitleFlush:
+			eDebug("eServiceApp::gotExtPlayerMessage - subtitleFlush");
+			if (m_has_selected_subtitle_track && isEmbeddedTrack(m_selected_subtitle_track))
+			{
+				std::queue<subtitleMessage> pulled;
+				player->getSubtitles(pulled);
+				std::set<std::string> keep;
+				std::queue<subtitleMessage> check(pulled);
+				for (; !check.empty(); check.pop())
+					for (size_t i = 0; i < check.front().images.size(); i++)
+						keep.insert(check.front().images[i].file);
+				m_prev_subtitle_message = NULL;
+				clearEmbeddedSubtitlePages(true, &keep);
+				addSubtitles(pulled);
+				if (!m_embedded_subtitle_pages.empty())
+					my_subtitle_sync_timer->start(1, true);
+			}
+			else
+			{
+				discardQueuedSubtitles();
+				if (m_has_selected_subtitle_track && isExternalTrack(m_selected_subtitle_track))
+				{
+					m_prev_subtitle_message = NULL;
+					hideTextSubtitle();
+					my_subtitle_sync_timer->start(1, true);
+				}
+			}
 			break;
 		case PlayerMessage::radioTextAvailable:
 		{
@@ -917,6 +1597,40 @@ void eServiceApp::gotExtPlayerMessage(int message)
 			player->getRadioText(rt, title, artist);
 			eDebug("eServiceApp::gotExtPlayerMessage - radioTextAvailable rt=\"%s\" title=\"%s\" artist=\"%s\"", rt.c_str(), title.c_str(), artist.c_str());
 			recvMetadata(rt, title, artist);
+			break;
+		}
+		case PlayerMessage::coverAvailable:
+			eDebug("eServiceApp::gotExtPlayerMessage - coverAvailable");
+			/* VTi MediaPlayer erwartet das eingebettete Cover in /tmp/.id3coverart
+			 * ueber iPlayableService.evUser+13 (identisch zu eServiceMP3). */
+			if (m_has_event_slot) m_event_slot(this, evUser + 13);
+			break;
+		case PlayerMessage::windStart:
+			eDebug("eServiceApp::gotExtPlayerMessage - windStart");
+			if (m_has_event_slot) m_event_slot(this, evSOF);
+			break;
+		case PlayerMessage::windEnd:
+			eDebug("eServiceApp::gotExtPlayerMessage - windEnd");
+			if (m_has_event_slot) m_event_slot(this, evEOF);
+			break;
+		case PlayerMessage::chaptersChanged:
+		{
+			/* Kapitel nur zur Laufzeit als CueSheet-Marken (Typ 2) einblenden,
+			 * niemals in die .cuts-Datei schreiben. */
+			std::vector<chapterEntry> chapters;
+			player->getChapters(chapters);
+			std::set<pts_t> next_marks;
+			for (std::vector<chapterEntry>::const_iterator i(chapters.begin()); i != chapters.end(); ++i)
+			{
+				if (i->start_ms > 0)
+					next_marks.insert((pts_t)i->start_ms * 90);
+			}
+			if (next_marks != m_chapter_marks)
+			{
+				m_chapter_marks.swap(next_marks);
+				SALOG("chapters: %zu chapters (%zu runtime marks)", chapters.size(), m_chapter_marks.size());
+				if (m_has_event_slot) m_event_slot(this, evCuesheetChanged);
+			}
 			break;
 		}
 		default:
@@ -1011,7 +1725,9 @@ RESULT eServiceApp::start()
 	// keine Player-Position - kein Warten auf den Player noetig.
 	if (isLocalFile()) loadCuesheet();
 	std::string path_str(m_ref.path);
-	HeaderMap headers = getHeaders(m_ref.path);
+	HeaderMap rawHeaders = getHeaders(m_ref.path);
+	CencKeys cencKeys = extractCencKeys(rawHeaders);
+	HeaderMap headers = filterHttpHeaders(rawHeaders);
 	if (options->HLSExplorer && options->autoSelectStream)
 	{
 		if (!m_subservices_checked)
@@ -1078,6 +1794,7 @@ RESULT eServiceApp::start()
 			fclose(_f);
 		}
 	}
+	player->setCencKeys(cencKeys);
 	player->start(cleanUrl, headers);
 	return 0;
 }
@@ -1085,6 +1802,7 @@ RESULT eServiceApp::start()
 RESULT eServiceApp::stop()
 {
 	SALOG("stop: called");
+	m_stopping = true;
 	/* Prevent stale evEOF/evStopped from reaching enigma2 after we return.
 	   The pollTimer can still fire while enigma2 is cleaning up; without this
 	   guard a second evStopped/evEOF fires and corrupts enigma2 state. */
@@ -1093,6 +1811,8 @@ RESULT eServiceApp::stop()
 	m_rtptext.clear();
 	m_meta_title.clear();
 	m_meta_artist.clear();
+	if (my_live_reconnect_timer) my_live_reconnect_timer->stop();
+	if (my_live_check_timer) my_live_check_timer->stop();
 	if (my_subtitle_sync_timer) my_subtitle_sync_timer->stop();
 	if (my_event_updated_info_timer) my_event_updated_info_timer->stop();
 	if (my_nownext_timer) my_nownext_timer->stop();
@@ -1140,8 +1860,119 @@ RESULT eServiceApp::stop()
 	}
 
 	player->stop();
+	if (m_subtitle_pages == &m_embedded_subtitle_pages)
+		clearEmbeddedSubtitlePages(true);
 	SALOG("stop: player->stop() done");
 	return 0;
+}
+
+#define SAPP_FFERRTAG(a, b, c, d) (-(int)((unsigned)(a) | ((unsigned)(b) << 8) | ((unsigned)(c) << 16) | ((unsigned)(d) << 24)))
+
+bool eServiceApp::isLiveStream()
+{
+	if (isLocalFile() || m_ref.path.compare(0, 7, "file://") == 0)
+		return false;
+	if (!m_player_started)
+		return m_live_reconnects > 0;
+	return player->lengthMs() <= 0;
+}
+
+bool eServiceApp::isPermanentPlayerError()
+{
+	if (player->exitCode() == 1)
+		return true;
+	errorMessage e;
+	if (player->getErrorMessage(e) != 0)
+		return false;
+	switch (e.code)
+	{
+		case -2:  // ENOENT
+		case -13: // EACCES
+		case SAPP_FFERRTAG(0xF8, '4', '0', '0'):
+		case SAPP_FFERRTAG(0xF8, '4', '0', '1'):
+		case SAPP_FFERRTAG(0xF8, '4', '0', '3'):
+		case SAPP_FFERRTAG(0xF8, '4', '0', '4'):
+		case SAPP_FFERRTAG(0xF8, '4', 'X', 'X'):
+			SALOG("live reconnect: permanent player error %d (%s), no reconnect", e.code, e.message.c_str());
+			return true;
+		default:
+			return false;
+	}
+}
+
+void eServiceApp::checkLiveRestart()
+{
+	ePtr<iPlayableService> guard = this;
+	pts_t pos = 0;
+	if (getPlayPosition(pos) < 0)
+		return;
+	if (pos > m_max_position)
+	{
+		m_max_position = pos;
+		return;
+	}
+	/* Bei einem VOD ohne Laengenangabe startet FFmpeg mit reconnect_streamed=1
+	 * am Ende wieder bei Byte 0: Position springt von > 30 s auf < 10 s zurueck. */
+	if (m_max_position - pos > 30 * 90000LL && pos < 10 * 90000LL)
+	{
+		SALOG("live reconnect: position jumped back from %lld to %lld s (VOD without length), stopping",
+			(long long)(m_max_position / 90000), (long long)(pos / 90000));
+		if (my_live_check_timer)
+			my_live_check_timer->stop();
+		m_ffmpeg_reconnect = false;
+		m_not_live = true;
+		player->stop();
+		if (m_has_event_slot) m_event_slot(this, evEOF);
+	}
+}
+
+void eServiceApp::liveReconnect()
+{
+	ePtr<iPlayableService> guard = this;
+	if (m_stopping)
+		return;
+	SALOG("live reconnect: reconnecting %s", redactUrlForLog(m_ref.path).c_str());
+	int audio_track = player ? player->audioGetCurrentTrackNum() : 0;
+	if (audio_track > 0)
+		m_reconnect_audio_track = audio_track;
+	m_reconnect_channel = player ? player->audioGetChannel() : STEREO;
+	if (my_subtitle_sync_timer)
+		my_subtitle_sync_timer->stop();
+	if (my_event_updated_info_timer)
+		my_event_updated_info_timer->stop();
+	if (my_live_check_timer)
+		my_live_check_timer->stop();
+	m_prev_subtitle_message = NULL;
+	clearEmbeddedSubtitlePages(true);
+	m_decoder_time_valid_state = 0;
+	m_prev_decoder_time = -1;
+	if (m_has_selected_subtitle_track && isEmbeddedTrack(m_selected_subtitle_track))
+		m_reconnect_subtitle = true;
+	if (player)
+	{
+		player->stop();
+		delete player;
+		player = 0;
+	}
+	if (extplayer)
+	{
+		delete extplayer;
+		extplayer = 0;
+	}
+	extplayer = createPlayer(m_ref);
+	if (extplayer && m_ffmpeg_reconnect)
+	{
+		extplayer->setLiveStream(true);
+		m_max_position = 0;
+		if (my_live_check_timer)
+			my_live_check_timer->start(1000, false);
+	}
+	player = new PlayerBackend(extplayer);
+	player->gotPlayerMessage = [this](int msg) { gotExtPlayerMessage(msg); };
+	m_player_started = false;
+	m_paused = false;
+	m_reconnected = true;
+	start();
 }
 
 // __iPausableService
@@ -1167,7 +1998,18 @@ RESULT eServiceApp::setSlowMotion(int ratio)
 RESULT eServiceApp::setFastForward(int ratio)
 {
 	eDebug("eServiceApp::setFastForward - ratio = %d", ratio);
-	return -1;
+	if (ratio == 0 || ratio == 1)
+	{
+		return player ? player->resume() : -1;
+	}
+	pts_t length = 0;
+	if (!player || !player->canWind() || isNonSeekableLiveStream() ||
+	    getLength(length) < 0 || length <= 0)
+	{
+		return -1;
+	}
+	m_paused = false;
+	return player->fastForward(ratio);
 }
 
 
@@ -1175,6 +2017,7 @@ RESULT eServiceApp::setFastForward(int ratio)
 RESULT eServiceApp::getLength(pts_t& pts)
 {
 	//eDebug("eServiceApp::getLength");
+	pts = 0;
 	int length;
 	if (player->getLength(length) < 0)
 	{
@@ -1188,11 +2031,71 @@ RESULT eServiceApp::getLength(pts_t& pts)
 	return 0;
 }
 
+bool eServiceApp::isNonSeekableLiveStream() const
+{
+	return m_ref.path.find("://") != std::string::npos
+		&& m_ref.path.compare(0, 7, "file://") != 0
+		&& player && player->hasReportedLength() && player->lengthMs() <= 0;
+}
+
 RESULT eServiceApp::seekTo(pts_t to)
 {
 	eDebug("eServiceApp::seekTo - position = %lld", to);
-	pts_t length;
-	if (to < 0)
+	if (isNonSeekableLiveStream())
+	{
+		SALOG("eServiceApp::seekTo - rejected for live stream without length");
+		return -1;
+	}
+	/* EMC ruft bei evStart und bei Resume->"Nein" (playLastCB(False)) automatisch
+	 * jumpToFirstMark() auf. Reine Kapitelmarken duerfen dort nicht angesprungen
+	 * werden. Liegt dahinter aber eine echte .cuts-Marke innerhalb von EMCs
+	 * Sprungfenster, direkt auf diese echte Marke umleiten, sonst ablehnen. */
+	if (m_chapter_marks.count(to) && !m_file_mark_pts.count(to)
+			&& isCalledFromPythonFunc("jumpToFirstMark", NULL))
+	{
+		pts_t cur = 0;
+		if (getPlayPosition(cur) < 0)
+			cur = 0;
+		pts_t min_pts = cur + 180000LL;
+		pts_t margin = getEmcJumpMarginPts();
+		pts_t len = 0;
+		if (getLength(len) < 0 || len <= 0)
+			len = 486000000LL;
+		pts_t middle = len / 2;
+
+		pts_t user_mark = -1;
+		for (std::set<pts_t>::const_iterator it = m_file_mark_pts.begin(); it != m_file_mark_pts.end(); ++it)
+		{
+			if (*it > min_pts && *it < margin && *it < middle)
+			{
+				user_mark = *it;
+				break;
+			}
+		}
+		if (user_mark >= 0)
+		{
+			SALOG("eServiceApp::seekTo - redirecting EMC jumpToFirstMark from chapter %lld to user mark %lld",
+				(long long)to, (long long)user_mark);
+			to = user_mark;
+		}
+		else
+		{
+			SALOG("eServiceApp::seekTo - rejected jumpToFirstMark to chapter mark %lld", (long long)to);
+			return -1;
+		}
+	}
+	bool pauseAfterSeek = false;
+	pts_t length = 0;
+	if (to == -1 && player && player->canWind() && getLength(length) == 0 && length > 90000)
+	{
+		/* VTi __evEOF setzt SEEK_STATE_EOF ohne Pause und ruft seekTo(-1) auf.
+		 * 1 s vor dem Ende positionieren und pausieren, damit der Film dort
+		 * stehenbleibt und erst nach Play ins regulaere EOF (on_movie_eof)
+		 * laeuft. */
+		to = length - 90000;
+		pauseAfterSeek = true;
+	}
+	else if (to < 0)
 	{
 		to = 0;
 	}
@@ -1205,7 +2108,12 @@ RESULT eServiceApp::seekTo(pts_t to)
 		stop();
 		return 0;
 	}
-	player->seekTo(int(to/90000));
+	player->seekToMs(int(to/90));
+	if (pauseAfterSeek)
+	{
+		SALOG("eServiceApp::seekTo(-1) - pausing 1s before EOF (to=%lld)", (long long)to);
+		player->pause();
+	}
 
 	m_prev_decoder_time = -1;
 	m_decoder_time_valid_state = 0;
@@ -1219,6 +2127,11 @@ RESULT eServiceApp::seekTo(pts_t to)
 RESULT eServiceApp::seekRelative(int direction, pts_t to)
 {
 	eDebug("eServiceApp::seekRelative - position = %lld", direction*to);
+	if (isNonSeekableLiveStream())
+	{
+		SALOG("eServiceApp::seekRelative - rejected for live stream without length");
+		return -1;
+	}
 	pts_t position;
 	if (getPlayPosition(position) < 0)
 	{
@@ -1231,6 +2144,7 @@ RESULT eServiceApp::seekRelative(int direction, pts_t to)
 RESULT eServiceApp::getPlayPosition(pts_t& pts)
 {
 	//eDebug("eServiceApp::getPlayPosition");
+	pts = 0;
 	int position;
 	if (player->getPlayPosition(position) < 0)
 	{
@@ -1251,7 +2165,16 @@ RESULT eServiceApp::setTrickmode(int trick)
 RESULT eServiceApp::isCurrentlySeekable()
 {
 	eDebug("eServiceApp::isCurrentlySeekable");
-	return -1;
+	/* VTi prueft Bit 0 (& 1) fuer Springen/Pause und Bit 1 (& 2) fuer Spulen.
+	 * Niemals 0 zurueckgeben, damit Pause und Zifferntasten im MoviePlayer
+	 * auch bei Live-Streams aktiv bleiben. */
+	pts_t length = 0;
+	if (player && player->canWind() && !isNonSeekableLiveStream() &&
+	    getLength(length) == 0 && length > 0)
+	{
+		return 3;
+	}
+	return 1;
 }
 
 
@@ -1281,7 +2204,24 @@ PyObject *eServiceApp::getCutList()
 {
 	PyObject *list = PyList_New(0);
 
-	for (std::multiset<cueEntry>::const_iterator i(m_cue_entries.begin()); i != m_cue_entries.end(); ++i)
+	std::multiset<cueEntry> entries(m_cue_entries);
+	/* Laufzeit-Kapitelmarken einmischen, die noch nicht als echte Marke in .cuts stehen. */
+	for (std::set<pts_t>::const_iterator c(m_chapter_marks.begin()); c != m_chapter_marks.end(); ++c)
+	{
+		bool found = false;
+		for (std::multiset<cueEntry>::const_iterator i(m_cue_entries.begin()); i != m_cue_entries.end(); ++i)
+		{
+			if (i->what == 2 && i->where == *c)
+			{
+				found = true;
+				break;
+			}
+		}
+		if (!found)
+			entries.insert(cueEntry(*c, 2));
+	}
+
+	for (std::multiset<cueEntry>::const_iterator i(entries.begin()); i != entries.end(); ++i)
 	{
 		PyObject *tuple = PyTuple_New(2);
 		PyTuple_SET_ITEM(tuple, 0, PyLong_FromLongLong(i->where));
@@ -1300,6 +2240,7 @@ void eServiceApp::setCutList(SWIG_PYOBJECT(ePyObject) list)
 
 	Py_ssize_t size = PyList_Size(list);
 	m_cue_entries.clear();
+	std::set<pts_t> next_file_marks;
 
 	for (Py_ssize_t i = 0; i < size; ++i)
 	{
@@ -1323,8 +2264,15 @@ void eServiceApp::setCutList(SWIG_PYOBJECT(ePyObject) list)
 		}
 		pts_t pts = PyLong_AsLongLong(ppts);
 		int type = PyLong_AsLong(ptype);
+		/* Laufzeit-Kapitelmarken, die nicht schon vom Nutzer gesetzt waren, nie in
+		 * m_cue_entries/.cuts uebernehmen (z.B. bei InfoBarCueSheetSupport.uploadCuesheet()). */
+		if (type == 2 && m_chapter_marks.count(pts) && !m_file_mark_pts.count(pts))
+			continue;
 		m_cue_entries.insert(cueEntry(pts, type));
+		if (type == 2)
+			next_file_marks.insert(pts);
 	}
+	m_file_mark_pts.swap(next_file_marks);
 	m_cuesheet_changed = true;
 
 	if (m_has_event_slot) m_event_slot(this, evCuesheetChanged);
@@ -1344,6 +2292,7 @@ void eServiceApp::loadCuesheet()
 	std::string filename = m_ref.path + ".cuts";
 
 	m_cue_entries.clear();
+	m_file_mark_pts.clear();
 
 	FILE *f = fopen(filename.c_str(), "rb");
 	if (f)
@@ -1365,6 +2314,8 @@ void eServiceApp::loadCuesheet()
 				break;
 
 			m_cue_entries.insert(cueEntry(where, what));
+			if (what == 2)
+				m_file_mark_pts.insert(where);
 		}
 		fclose(f);
 		SALOG("loadCuesheet: %s has %zu entries", filename.c_str(), m_cue_entries.size());
@@ -1533,6 +2484,28 @@ static std::string formatAudioChannels(int channels)
 }
 
 // __iAudioTrackSelection
+void eServiceApp::restoreCachedAudioTrack()
+{
+	if (m_paused || m_cached_audio_track < 0 || !player)
+		return;
+	if (m_cached_audio_track >= player->audioTrackCount())
+		return;
+	int wanted = m_cached_audio_track;
+	m_cached_audio_track = -1;
+	if (player->audioGetCurrentTrackNum() == wanted)
+		return;
+	SALOG("audio cache: restoring track %d for %s", wanted, m_audio_cache_key.c_str());
+	player->audioSelectTrack(wanted);
+	if (m_has_event_slot) m_event_slot(this, evUpdatedInfo);
+}
+
+void eServiceApp::saveAudioTrack(int track)
+{
+	if (m_audio_cache_key.empty() || !isAudioUseCacheEnabled())
+		return;
+	storeCachedAudioTrack(m_audio_cache_key, track);
+}
+
 int eServiceApp::getNumberOfTracks()
 {
 	eDebug("eServiceApp::getNumberOfTracks");
@@ -1542,10 +2515,23 @@ int eServiceApp::getNumberOfTracks()
 RESULT eServiceApp::selectTrack(unsigned int i)
 {
 	eDebug("eServiceApp::selectTrack = %d", i);
+	if (m_paused)
+	{
+		audioStream track;
+		if (player->audioGetTrackInfo(track, i) < 0)
+			return -1;
+		m_reconnect_audio_track = -1;
+		m_cached_audio_track = (int)i;
+		saveAudioTrack((int)i);
+		return 0;
+	}
 	if (player->audioSelectTrack(i) < 0)
 	{
 		return -1;
 	}
+	m_reconnect_audio_track = -1;
+	m_cached_audio_track = -1;
+	saveAudioTrack((int)i);
 	/* Tonspurwechsel (z.B. 2.0 -> 5.1) soll Skins/Plugins, die
 	 * sTagChannelMode/sIsMultichannel/sUser+14 abfragen, sofort
 	 * benachrichtigen statt erst beim naechsten zufaelligen Update. */
@@ -1612,13 +2598,17 @@ int eServiceApp::getCurrentTrack()
 int eServiceApp::getCurrentChannel()
 {
 	eDebug("eServiceApp::getCurrentChannel");
+	if (player->canSelectAudioChannel())
+		return player->audioGetChannel();
 	return STEREO;
 }
 
 RESULT eServiceApp::selectChannel(int i)
 {
 	eDebug("eServiceApp::selectChannel %d", i);
-	return -1;
+	if (i != LEFT && i != STEREO && i != RIGHT)
+		return -1;
+	return player->audioSelectChannel(i);
 }
 
 
@@ -1626,6 +2616,12 @@ RESULT eServiceApp::selectChannel(int i)
 RESULT eServiceApp::enableSubtitles(iSubtitleUser *user, struct SubtitleTrack &track)
 {
 	my_subtitle_sync_timer->stop();
+	bool same_track = m_has_selected_subtitle_track
+			&& m_selected_subtitle_track.type == track.type
+			&& m_selected_subtitle_track.pid == track.pid
+			&& m_selected_subtitle_track.page_number == track.page_number
+			&& m_selected_subtitle_track.magazine_number == track.magazine_number
+			&& m_selected_subtitle_track.language_code == track.language_code;
 	m_prev_subtitle_message = NULL;
 	m_subtitle_pages = NULL;
 	m_has_selected_subtitle_track = false;
@@ -1634,22 +2630,59 @@ RESULT eServiceApp::enableSubtitles(iSubtitleUser *user, struct SubtitleTrack &t
 	m_prev_decoder_time = -1;
 
 	ssize_t track_pos = getTrackPosition(track);
+	if (track_pos == -1 && m_subtitle_tracks.empty())
+	{
+		std::vector<struct SubtitleTrack> tracks;
+		getSubtitleList(tracks);
+		track_pos = getTrackPosition(track);
+	}
 	if (track_pos == -1)
 	{
 		eWarning("eServiceApp::enableSubtitles - track is not in the map!");
 		return -1;
 	}
+	/* Forced-only-Modus (so1) VOR subtitleSelectTrack() setzen, damit
+	 * exteplayer3 keine fruehen unforced PGS-Cues (t=0) vor so1 durchlaesst. */
+	bool forced_only = isEmbeddedTrack(track)
+			&& (track.pid == m_forced_only_pid || (same_track && m_forced_only_active));
+	m_forced_only_pid = -1;
+	if (forced_only != m_forced_only_active)
+	{
+		player->subtitleForcedOnly(forced_only);
+		m_forced_only_active = forced_only;
+	}
+
 	if (isEmbeddedTrack(track))
 	{
 		eDebug("eServiceApp::enableSubtitles - track = %d (embedded)", track.pid);
-		m_embedded_subtitle_pages.clear();
 		m_subtitle_pages = &m_embedded_subtitle_pages;
-		player->subtitleSelectTrack(track.pid);
-		my_subtitle_sync_timer->start(1, true);
+		/* Bei erneutem Aktivieren derselben Spur (z. B. restartSubtitle())
+		 * bereits gepufferte Cues erhalten, statt sie zu verwerfen. */
+		if (same_track && !m_embedded_subtitle_pages.empty())
+		{
+			my_subtitle_sync_timer->start(1, true);
+		}
+		else
+		{
+			if (m_subtitle_widget != user)
+			{
+				m_graphic_shown = false;
+				m_pango_shown = false;
+			}
+			clearEmbeddedSubtitlePages(true);
+			player->subtitleSelectTrack(track.pid);
+			my_subtitle_sync_timer->start(1, true);
+		}
 	}
 	else if (isExternalTrack(track))
 	{
 		eDebug("eServiceApp::enableSubtitles - track = %d (external)", track.pid);
+		if (m_subtitle_widget != user)
+		{
+			m_graphic_shown = false;
+			m_pango_shown = false;
+		}
+		clearEmbeddedSubtitlePages(true);
 		subtitleStream s = m_subtitle_streams[track_pos];
 		m_subtitle_pages = m_subtitle_manager.load(s.path);
 		if (m_subtitle_pages != NULL)
@@ -1684,12 +2717,19 @@ RESULT eServiceApp::disableSubtitles()
 	eDebug("eServiceApp::disableSubtitles");
 	my_subtitle_sync_timer->stop();
 	m_prev_subtitle_message = NULL;
-	m_embedded_subtitle_pages.clear();
+	clearEmbeddedSubtitlePages(false);
 	m_subtitle_pages = NULL;
 	m_has_selected_subtitle_track = false;
+	m_reconnect_subtitle = false;
 	if (m_subtitle_widget) m_subtitle_widget->destroy();
 	m_subtitle_widget = 0;
 
+	m_forced_only_pid = -1;
+	if (m_forced_only_active)
+	{
+		player->subtitleForcedOnly(false);
+		m_forced_only_active = false;
+	}
 	player->subtitleSelectTrack(-1);
 
 	m_decoder_time_valid_state = 0;
@@ -1818,6 +2858,36 @@ RESULT eServiceApp::getCachedSubtitle(struct SubtitleTrack &track)
 				track = *it;
 				eDebug("eServiceApp::getCachedSubtitle - selected forced external track by filename convention");
 				return 0;
+			}
+		}
+
+		/* Blu-ray-PGS-Spuren tragen Forced-Bilder oft innerhalb der normalen
+		 * Vollspur (AV_SUBTITLE_FLAG_FORCED). Wenn exteplayer3 "forcedonly"
+		 * meldet, deutsche PGS-Spur waehlen und per so1 filtern. */
+		if (player->canSubtitleForcedOnly())
+		{
+			for (std::vector<struct SubtitleTrack>::iterator it = embedded_tracks.begin(); it != embedded_tracks.end(); ++it)
+			{
+				ssize_t pos = getTrackPosition(*it);
+				if (pos < 0 || (size_t)pos >= m_subtitle_streams.size())
+				{
+					continue;
+				}
+				const subtitleStream &stream = m_subtitle_streams[pos];
+				if (stream.description.find("PGS") == std::string::npos)
+				{
+					continue;
+				}
+				std::string lang_lower(stream.language_code);
+				std::transform(lang_lower.begin(), lang_lower.end(), lang_lower.begin(), ::tolower);
+				if (lang_lower.find("ger") != std::string::npos || lang_lower.find("deu") != std::string::npos
+						|| matchesGermanIsoCode(lang_lower))
+				{
+					track = *it;
+					m_forced_only_pid = it->pid;
+					eDebug("eServiceApp::getCachedSubtitle - selected German PGS track with forced-only filter");
+					return 0;
+				}
 			}
 		}
 
@@ -1959,7 +3029,7 @@ RESULT eServiceApp::getName(std::string& name)
 	std::string title = m_ref.getName();
 	if (title.empty())
 	{
-		name = m_ref.path;
+		name = Url(m_ref.path).url();
 		size_t n = name.rfind('/');
 		if (n != std::string::npos)
 			name = name.substr(n + 1);
@@ -2219,11 +3289,12 @@ RESULT eStaticServiceAppInfo::getName(const eServiceReference &ref, std::string 
 		name = ref.name;
 	else
 	{
-		size_t last = ref.path.rfind('/');
+		std::string base = Url(ref.path).url();
+		size_t last = base.rfind('/');
 		if (last != std::string::npos)
-			name = ref.path.substr(last+1);
+			name = base.substr(last+1);
 		else
-			name = ref.path;
+			name = base;
 	}
 	return 0;
 }
@@ -2306,12 +3377,12 @@ RESULT eStaticServiceAppInfo::getEvent(const eServiceReference &ref, ePtr<eServi
 		pthread_mutex_unlock(&s_active_services_mutex);
 		if (isActive)
 		{
-			SALOG("eStaticServiceAppInfo::getEvent - suppressed for actively playing ref=%s (VTi ServiceName.py workaround)", ref.toString().c_str());
+			SALOG("eStaticServiceAppInfo::getEvent - suppressed for actively playing ref=%s (VTi ServiceName.py workaround)", redactUrlForLog(ref.toString()).c_str());
 			evt = 0;
 			return -1;
 		}
 	}
-	SALOG("eStaticServiceAppInfo::getEvent - ref=%s data0=%d start_time=%ld", ref.toString().c_str(), ref.getData(0), (long)start_time);
+	SALOG("eStaticServiceAppInfo::getEvent - ref=%s data0=%d start_time=%ld", redactUrlForLog(ref.toString()).c_str(), ref.getData(0), (long)start_time);
 	if (Url(ref.path).url().find("://") != std::string::npos)
 	{
 		eServiceReference equivalentref;
@@ -2340,6 +3411,53 @@ RESULT eStaticServiceAppInfo::getEvent(const eServiceReference &ref, ePtr<eServi
 			{
 				SALOG("eStaticServiceAppInfo::getEvent - FOUND via idServiceMP3 fallback, evt_valid=%d", (bool)evt);
 				return 0;
+			}
+		}
+	}
+	else if (!ref.path.empty())
+	{
+		// Lokale Datei: Enigma2s eigene Services (z.B. eStaticServiceDVBPVRInformation
+		// fuer DVB-Aufnahmen) lesen hier wahlweise eine neben der Datei liegende
+		// .eit-Datei ein. Dieser Fallback fehlte bisher komplett, wodurch z.B. per
+		// Mediathek-Plugin heruntergeladene Dateien mit beigelegter .eit keine
+		// Beschreibung in der Filmliste zeigten.
+		//
+		// WICHTIG: Hier darf NIE selbst "new eServiceEvent" aufgerufen werden. Der
+		// DECLARE_REF-Platzhalter fuer VTis echten pthread_mutex_t (siehe object.h)
+		// bleibt dabei uninitialisiert, da eServiceEvent keinen eigenen Konstruktor
+		// hat und der von GCC in serviceapp.so generierte Default-Konstruktor den
+		// rohen char-Puffer nicht nullt. Ruft dann eServiceEvent::AddRef() (laeuft
+		// in der echten enigma2-Binary) pthread_mutex_lock() auf Speichermuell auf,
+		// blockiert das dauerhaft und friert den kompletten Hauptthread/WebIF ein
+		// (per gdb-Backtrace bis auf den Maschinenbefehl nachgewiesen). Statt-
+		// dessen wird an Enigma2s eigene DVB-PVR-Info-Klasse delegiert, die ihre
+		// eServiceEvent-Instanz komplett innerhalb der echten Binary erzeugt,
+		// serviceapp.so fasst dabei nur den zurueckgegebenen ePtr<> an.
+		std::string base = ref.path;
+		size_t slash = base.find_last_of('/');
+		size_t dot = base.find_last_of('.');
+		if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
+			base.resize(dot);
+
+		struct stat eitStat;
+		if (stat((base + ".eit").c_str(), &eitStat) == 0 && S_ISREG(eitStat.st_mode))
+		{
+			eServiceReference dvbref;
+			dvbref.type = eServiceReference::idDVB;
+			dvbref.path = base + ".ts";
+
+			ePtr<eServiceCenter> sc;
+			if (!eServiceCenter::getPrivInstance(sc) && sc)
+			{
+				ePtr<iStaticServiceInformation> info;
+				if (!sc->info(dvbref, info) && info)
+				{
+					if (!info->getEvent(dvbref, evt, start_time) && evt)
+					{
+						SALOG("eStaticServiceAppInfo::getEvent - FOUND via local .eit file (delegiert an DVB-PVR-Info) %s", dvbref.path.c_str());
+						return 0;
+					}
+				}
 			}
 		}
 	}
@@ -2514,8 +3632,11 @@ exteplayer3_set_setting(PyObject *self, PyObject *args)
 	char debugLoggingParam = -1;
 	char pcmAudioExportParam = -1;
 	char liveSyncParam = -1;
+	int dtsTranscodingParam = -1;
+	int truehdTranscodingParam = -1;
+	char aacHeTranscodingParam = -1;
 
-	if (!PyArg_ParseTuple(args, "ibbbbb|ibbbb", &settingId, &aacSwDecoding, &dtsSwDecoding, &wmaSwDecoding, &lpcmInjection, &downmix, &hlsQualityMode, &hlsAudioDefaultOnly, &debugLoggingParam, &pcmAudioExportParam, &liveSyncParam))
+	if (!PyArg_ParseTuple(args, "ibbbbb|ibbbbiib", &settingId, &aacSwDecoding, &dtsSwDecoding, &wmaSwDecoding, &lpcmInjection, &downmix, &hlsQualityMode, &hlsAudioDefaultOnly, &debugLoggingParam, &pcmAudioExportParam, &liveSyncParam, &dtsTranscodingParam, &truehdTranscodingParam, &aacHeTranscodingParam))
 		return NULL;
 
 	ExtEplayer3Options *options = NULL;
@@ -2554,6 +3675,12 @@ exteplayer3_set_setting(PyObject *self, PyObject *args)
 			options->pcmAudioExportEnabled = (pcmAudioExportParam != 0);
 		if (liveSyncParam != -1)
 			options->liveSyncEnabled = (liveSyncParam != 0);
+		if (dtsTranscodingParam != -1)
+			options->dtsTranscoding = dtsTranscodingParam;
+		if (truehdTranscodingParam != -1)
+			options->truehdTranscoding = truehdTranscodingParam;
+		if (aacHeTranscodingParam != -1)
+			options->aacHeTranscoding = (aacHeTranscodingParam != 0);
 	}
 	return Py_BuildValue("b", ret);
 }
@@ -2663,6 +3790,9 @@ static PyMethodDef serviceappMethods[] = {
 	 " debugLoggingEnabled - optional, (True, False), default False\n"
 	 " pcmAudioExportEnabled - optional, (True, False), default False - writes decoded PCM audio to /tmp/exteplayer3_pcm_audio.fifo for third-party plugins, forces software decoding (CPU cost)\n"
 	 " liveSyncEnabled - optional, (True, False), default False - holds the picture briefly at the start of a live stream until enough audio is buffered, against receivers dropping late audio; also keeps watching the buffer during playback\n"
+	 " dtsTranscoding - optional, (0 - off, 1 - AC-3, 2 - E-AC-3), default 0\n"
+	 " truehdTranscoding - optional, (0 - off, 1 - AC-3, 2 - E-AC-3), default 0\n"
+	 " aacHeTranscoding - optional, (True, False), default False - transcode HE-AAC to AAC-LC\n"
 	},
 	{"serviceapp_set_setting", serviceapp_set_setting, METH_VARARGS,
 	 "set serviceapp settings (setting_id, HLSExplorer, autoSelectStream, connectionSpeedInKb, autoTurnOnSubtitles\n\n"

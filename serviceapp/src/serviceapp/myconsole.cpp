@@ -44,11 +44,22 @@ int bidirpipe(int pfd[], const char *cmd , const char * const argv[], const char
                 close(pfderr[0]) == -1 || close(pfderr[1]) == -1 )
             _exit(0);
 
-        for (unsigned int i=3; i < 90; ++i )
+        long maxfd = sysconf(_SC_OPEN_MAX);
+        if (maxfd <= 0)
+            maxfd = 1024;
+        else if (maxfd > 65536)
+            maxfd = 65536;
+        for (long i=3; i < maxfd; ++i )
             close(i);
 
         if (cwd)
             chdir(cwd);
+
+        /* enigma2 laeuft im Hintergrund von enigma2.sh mit ignoriertem SIGINT/SIGQUIT;
+         * ignorierte Signale bleiben ueber exec() erhalten und sendCtrlC() wuerde das
+         * Kind nicht mehr erreichen. */
+        signal(SIGINT, SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
 
         execvp(cmd, (char * const *)argv); 
                 /* the vfork will actually suspend the parent thread until execvp is called. thus it's ok to use the shared arg/cmdline pointers here. */
@@ -325,13 +336,22 @@ void eConsoleContainer::readyWrite(int what)
         queue_data &d = outbuf.front();
         int wr = ::write( fd[1], d.data+d.dataSent, d.len-d.dataSent );
         if (wr < 0)
-            eDebug("eConsoleContainer write failed (%m)");
-        else
-            d.dataSent += wr;
-        if (d.dataSent == d.len)
         {
-            delete [] d.data;
-            outbuf.pop();
+            if (errno != EAGAIN && errno != EINTR)
+            {
+                eDebug("eConsoleContainer write failed (%m)");
+                delete [] d.data;
+                outbuf.pop();
+            }
+        }
+        else
+        {
+            d.dataSent += wr;
+            if (d.dataSent == d.len)
+            {
+                delete [] d.data;
+                outbuf.pop();
+            }
         }
     }
     if ( !outbuf.size() )

@@ -253,8 +253,26 @@ static int LimitSpsLevelWanted(void)
     return wanted;
 }
 
-/* Log the level of a SPS from avcC and limit it to 4.1 where wanted, see
- * LimitSpsLevelWanted(). */
+/* H.264-Streams mit Level > 5.1 (z.B. 5.2 oder 6.0 bei 720p50-HLS) bleiben
+ * auf ARM-Broadcom-Decodern schwarz. Level ueber 5.1 werden daher auf jeder
+ * CPU auf 5.1 begrenzt (das 4.1-Limit fuer MIPS bleibt unveraendert). */
+#define SPS_LEVEL_DECODER_MAX 51
+
+static int SpsLevelLimit(uint8_t level)
+{
+    if (level > 0x29 && LimitSpsLevelWanted())
+    {
+        return 0x29;
+    }
+    if (level > SPS_LEVEL_DECODER_MAX)
+    {
+        return SPS_LEVEL_DECODER_MAX;
+    }
+    return -1;
+}
+
+/* Log the level of a SPS from avcC and limit it where wanted, see
+ * SpsLevelLimit(). */
 static void LimitSpsLevel(unsigned char *sps, unsigned int len)
 {
     static const uint8_t profile_num[] = { 66, 77, 88, 100 };
@@ -270,10 +288,12 @@ static void LimitSpsLevel(unsigned char *sps, unsigned int len)
         if (sps[1] == profile_num[i])
         {
             uint8_t level_org = sps[3];
-            if (level_org > 0x29 && LimitSpsLevelWanted())
+            int level = SpsLevelLimit(level_org);
+            if (level >= 0)
             {
-                h264_printf(10, "H264 %s profile@%d.%d patched down to 4.1!", profile_str[i], level_org / 10 , level_org % 10);
-                sps[3] = 0x29; // level 4.1
+                h264_printf(10, "H264 %s profile@%d.%d patched down to %d.%d!", profile_str[i],
+                            level_org / 10, level_org % 10, level / 10, level % 10);
+                sps[3] = (unsigned char)level;
             }
             else
             {
@@ -360,11 +380,11 @@ static int SpsConstraintByte(const uint8_t *sps, unsigned int len)
 }
 
 /* The level byte to write for the SPS NAL unit "sps" of "len" bytes, or -1
- * when it stays as it is: the limit of LimitSpsLevel() for the SPS of the
+ * when it stays as it is: the limit of SpsLevelLimit() for the SPS of the
  * stream (in-band, Annex B), without its log line for every SPS. */
 static int SpsLevelByte(const uint8_t *sps, unsigned int len)
 {
-    if (len < 4 || (sps[0] & 0x1f) != 7 || sps[3] <= 0x29 || !LimitSpsLevelWanted())
+    if (len < 4 || (sps[0] & 0x1f) != 7)
     {
         return -1;
     }
@@ -374,7 +394,7 @@ static int SpsLevelByte(const uint8_t *sps, unsigned int len)
     case 77:
     case 88:
     case 100:
-        return 0x29;
+        return SpsLevelLimit(sps[3]);
     default:
         return -1;
     }

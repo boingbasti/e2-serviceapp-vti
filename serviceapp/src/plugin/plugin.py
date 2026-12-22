@@ -171,6 +171,53 @@ player_choices = ["gstplayer", "exteplayer3"]
 GSTPLAYER_VERSION = None
 EXTEPLAYER3_VERSION = None
 EXTEPLAYER3_VERSION_LABEL = None
+EXTEPLAYER3_CAPS = {}
+
+XCODE_AC3 = 1
+XCODE_AACLC = 2
+XCODE_EAC3 = 4
+
+
+def exteplayer3_xcode():
+    try:
+        return int(EXTEPLAYER3_CAPS.get("xcode", 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _exteplayer3_caps_from_output(data):
+    for line in data.splitlines():
+        try:
+            jsondata = json.loads(line)
+            caps = dict(jsondata["EPLAYER3_EXTENDED"])
+            caps["version"] = int(caps["version"])
+            return caps
+        except (ValueError, KeyError, TypeError):
+            pass
+    return None
+
+
+def _read_exteplayer3_version_label(version):
+    # Die tatsaechlich von opkg installierte Paketversion anzeigen (z.B.
+    # "189+vti001"), statt den eigenen Suffix blind an die vom Binary
+    # gemeldete Zahl zu haengen.
+    label = str(version)
+    try:
+        with open("/var/lib/opkg/status", "r") as f:
+            in_package = False
+            for line in f:
+                line = line.rstrip("\n")
+                if line.startswith("Package: "):
+                    in_package = (line[len("Package: "):] == "exteplayer3")
+                elif in_package and line.startswith("Version: "):
+                    ver = line[len("Version: "):].strip()
+                    if ":" in ver:
+                        ver = ver.split(":", 1)[1]
+                    label = ver
+                    break
+    except (IOError, OSError):
+        pass
+    return label
 
 config.plugins.serviceapp                               = ConfigSubsection()
 config_serviceapp                                       = config.plugins.serviceapp
@@ -229,6 +276,15 @@ for key in config_serviceapp.exteplayer3.keys():
     config_serviceapp.exteplayer3[key].hls_audio_default_only = ConfigBoolean(default = True)
     config_serviceapp.exteplayer3[key].pcm_audio_export = ConfigBoolean(default = False)
     config_serviceapp.exteplayer3[key].live_sync        = ConfigBoolean(default = False)
+    config_serviceapp.exteplayer3[key].dts_transcoding  = ConfigSelection(
+        default="no",
+        choices=[("no", _("No")), ("ac3", _("Dolby Digital")), ("eac3", _("Dolby Digital +"))])
+    config_serviceapp.exteplayer3[key].truehd_transcoding = ConfigSelection(
+        default="no",
+        choices=[("no", _("No")), ("ac3", _("Dolby Digital")), ("eac3", _("Dolby Digital +"))])
+    config_serviceapp.exteplayer3[key].aac_he_transcoding = ConfigSelection(
+        default="no",
+        choices=[("no", _("No")), ("aaclc", _("AAC-LC"))])
 
 
 def key_to_setting_id(key):
@@ -294,6 +350,7 @@ def init_serviceapp_settings():
         serviceapp_client.setGstreamerPlayerSettings(setting_id, video_sink, 
                 audio_sink, subtitle_enabled, buffer_size, buffer_duration)
 
+    xcode = exteplayer3_xcode()
     for key in config_serviceapp.exteplayer3.keys():
         setting_id     = key_to_setting_id(key)
         player_cfg     = config_serviceapp.exteplayer3[key]
@@ -307,11 +364,17 @@ def init_serviceapp_settings():
         hls_audio_default_only = player_cfg.hls_audio_default_only.value
         pcm_audio_export = player_cfg.pcm_audio_export.value
         live_sync        = player_cfg.live_sync.value
+        dts_val = player_cfg.dts_transcoding.value
+        dts_transcoding = 2 if (dts_val == "eac3" and (xcode & XCODE_EAC3)) else (1 if (dts_val == "ac3" and (xcode & XCODE_AC3)) else 0)
+        truehd_val = player_cfg.truehd_transcoding.value
+        truehd_transcoding = 2 if (truehd_val == "eac3" and (xcode & XCODE_EAC3)) else (1 if (truehd_val == "ac3" and (xcode & XCODE_AC3)) else 0)
+        aac_he_transcoding = bool(xcode & XCODE_AACLC) and (player_cfg.aac_he_transcoding.value == "aaclc")
 
         serviceapp_client.setExtEplayer3Settings(setting_id, aac_swdecoding,
                 dts_swdecoding, wma_swdecoding, lpcm_injecion, downmix,
                 hls_quality_mode, hls_audio_default_only, debug_logging,
-                pcm_audio_export, live_sync)
+                pcm_audio_export, live_sync,
+                dts_transcoding, truehd_transcoding, aac_he_transcoding)
 
     if config_serviceapp.servicemp3.player.value == "gstplayer":
         serviceapp_client.setServiceMP3GstPlayer()
@@ -319,6 +382,22 @@ def init_serviceapp_settings():
         serviceapp_client.setServiceMP3ExtEplayer3()
 
 init_serviceapp_settings()
+
+
+def _exteplayer3_version_detected(data, retval, extra_args):
+    global EXTEPLAYER3_VERSION, EXTEPLAYER3_VERSION_LABEL, EXTEPLAYER3_CAPS
+    caps = _exteplayer3_caps_from_output(data)
+    if caps is not None and caps != EXTEPLAYER3_CAPS:
+        EXTEPLAYER3_CAPS = caps
+        EXTEPLAYER3_VERSION = caps["version"]
+        EXTEPLAYER3_VERSION_LABEL = _read_exteplayer3_version_label(EXTEPLAYER3_VERSION)
+        print("[ServiceApp] found exteplayer3 - %d version, %s" % (EXTEPLAYER3_VERSION, caps))
+        init_serviceapp_settings()
+
+
+_version_console = Console()
+if serviceapp_client.isExtEplayer3Available():
+    _version_console.ePopen("exteplayer3", _exteplayer3_version_detected)
 
 
 class ServiceAppSettings(ConfigListScreen, Screen):
@@ -375,6 +454,24 @@ class ServiceAppSettings(ConfigListScreen, Screen):
             exteplayer3_options_cfg.downmix, _("Turn on downmix to stereo, when software decoding is in use")))
         config_list.append(getConfigListEntry("  " + _("LPCM injection"),
             exteplayer3_options_cfg.lpcm_injecion, _("Software decoder use LPCM for injection (otherwise wav PCM will be used)")))
+        xcode = exteplayer3_xcode()
+        if xcode & XCODE_AC3:
+            choices = [("no", _("No")), ("ac3", _("Dolby Digital"))]
+            if xcode & XCODE_EAC3:
+                choices.append(("eac3", _("Dolby Digital +")))
+            offered = [c[0] for c in choices]
+            for cfg in (exteplayer3_options_cfg.dts_transcoding, exteplayer3_options_cfg.truehd_transcoding):
+                value = cfg.value
+                if value in offered and hasattr(cfg, "setChoices"):
+                    cfg.setChoices(choices, default="no")
+                    cfg.value = value
+            config_list.append(getConfigListEntry("  " + _("DTS / DTS-HD transcoding"),
+                exteplayer3_options_cfg.dts_transcoding, _("Choose whether DTS / DTS-HD sound tracks should be transcoded to Dolby Digital or Dolby Digital +.")))
+            config_list.append(getConfigListEntry("  " + _("Dolby TrueHD transcoding"),
+                exteplayer3_options_cfg.truehd_transcoding, _("Choose whether Dolby TrueHD sound tracks should be transcoded to Dolby Digital or Dolby Digital +.")))
+        if xcode & XCODE_AACLC:
+            config_list.append(getConfigListEntry("  " + _("HE-AAC transcoding"),
+                exteplayer3_options_cfg.aac_he_transcoding, _("Choose whether HE-AAC sound tracks should be transcoded to AAC-LC.")))
         config_list.append(getConfigListEntry("  " + _("HLS/DASH start quality"),
             exteplayer3_options_cfg.hls_quality_mode, _("Which HLS/DASH variant exteplayer3 should start with, when it parses the manifest/playlist itself.")))
         config_list.append(getConfigListEntry("  " + _("HLS default audio only"),
@@ -549,39 +646,37 @@ class ServiceAppDetectPlayers(Screen):
             print "[ServiceApp] found gstplayer - %d version" % GSTPLAYER_VERSION
 
     def detect_exteplayer3(self, data, retval, extra_args):
-        global EXTEPLAYER3_VERSION, EXTEPLAYER3_VERSION_LABEL
-        EXTEPLAYER3_VERSION = None
-        EXTEPLAYER3_VERSION_LABEL = None
-        jsondata = self._get_first_json_data_from_string(data)
-        if jsondata is None:
-            print "[ServiceApp] cannot detect exteplayer3 version(1)!"
+        global EXTEPLAYER3_VERSION, EXTEPLAYER3_VERSION_LABEL, EXTEPLAYER3_CAPS
+        caps = _exteplayer3_caps_from_output(data)
+        if caps is None:
+            EXTEPLAYER3_VERSION = None
+            EXTEPLAYER3_VERSION_LABEL = None
+            EXTEPLAYER3_CAPS = {}
+            print "[ServiceApp] cannot detect exteplayer3 version!"
             return
-        try:
-            EXTEPLAYER3_VERSION = jsondata["EPLAYER3_EXTENDED"]["version"]
-        except KeyError:
-            print "[ServiceApp] cannot detect exteplayer3 version(2)!"
+        changed = (caps != EXTEPLAYER3_CAPS)
+        EXTEPLAYER3_CAPS = caps
+        EXTEPLAYER3_VERSION = caps["version"]
+        EXTEPLAYER3_VERSION_LABEL = _read_exteplayer3_version_label(EXTEPLAYER3_VERSION)
+        print "[ServiceApp] found exteplayer3 - %d version, %s" % (EXTEPLAYER3_VERSION, caps)
+        if changed:
+            init_serviceapp_settings()
+
+
+def record_failed_popup(name, empty, popup_id):
+    """Wird von serviceapp.so aufgerufen, wenn eine 5001/5002-Aufnahme am Stream scheitert."""
+    from Components.Language import language
+    from Tools.Notifications import AddPopup
+    if (language.getLanguage() or "").startswith("de"):
+        if empty:
+            text = "Aufnahme fehlgeschlagen: %s\n\nDer Stream war nicht erreichbar, es wurde nichts aufgezeichnet."
         else:
-            print "[ServiceApp] found exteplayer3 - %d version" % EXTEPLAYER3_VERSION
-            # Die tatsaechlich von opkg installierte Paketversion anzeigen (z.B.
-            # "188+vti001"), statt den eigenen Suffix blind an die vom Binary
-            # gemeldete Zahl zu haengen - sonst wuerde ein fremdes/anderes
-            # exteplayer3 faelschlich als eigenes VTi-Paket angezeigt.
-            EXTEPLAYER3_VERSION_LABEL = str(EXTEPLAYER3_VERSION)
-            try:
-                with open("/var/lib/opkg/status", "r") as f:
-                    in_package = False
-                    for line in f:
-                        line = line.rstrip("\n")
-                        if line.startswith("Package: "):
-                            in_package = (line[len("Package: "):] == "exteplayer3")
-                        elif in_package and line.startswith("Version: "):
-                            ver = line[len("Version: "):].strip()
-                            if ":" in ver:
-                                ver = ver.split(":", 1)[1]
-                            EXTEPLAYER3_VERSION_LABEL = ver
-                            break
-            except (IOError, OSError):
-                pass
+            text = "Aufnahme abgebrochen: %s\n\nDie Verbindung zum Stream ist abgerissen."
+    elif empty:
+        text = "Recording failed: %s\n\nThe stream could not be reached, nothing was recorded."
+    else:
+        text = "Recording aborted: %s\n\nThe connection to the stream was lost."
+    AddPopup(text=text % name, type=MessageBox.TYPE_ERROR, timeout=0, id=popup_id)
 
 
 def main(session, **kwargs):

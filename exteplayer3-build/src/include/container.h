@@ -2,6 +2,26 @@
 #define CONTAINER_H_
 
 #include <stdio.h>
+#include <stdint.h>
+
+/* Trick play of its own: the player winds on keyframes (f<speed>,
+ * b<speed>), the decoder plays them at its normal pace. Every output but
+ * the sh4 one. */
+#if defined(HAVE_DREAMNEXTGEN) || !defined(__sh__)
+#define HAVE_KEYFRAME_TRICK 1
+#endif
+
+#ifdef HAVE_KEYFRAME_TRICK
+/* called (play thread) when the input turns out not to be windable */
+extern void (*ffmpeg_trick_lost_cb)(void);
+#endif
+
+typedef struct ContainerChapter_s {
+    int64_t start_ms;
+    int64_t end_ms;
+    char *title;        /* "" when the chapter has none */
+    int32_t index;      /* its place in the input, for chapters with the same start */
+} ContainerChapter_t;
 
 typedef enum { 
 CONTAINER_INIT, 
@@ -11,6 +31,12 @@ CONTAINER_PLAY,
 CONTAINER_STOP, 
 CONTAINER_SEEK, 
 CONTAINER_SEEK_ABS, 
+CONTAINER_SEEK_ABS_MS, 
+CONTAINER_SEEK_ABS_MS_AFTER, 
+#ifdef HAVE_KEYFRAME_TRICK
+CONTAINER_TRICK,
+CONTAINER_TRICK_PTS,
+#endif
 CONTAINER_LENGTH, 
 CONTAINER_DEL, 
 CONTAINER_SWITCH_AUDIO, 

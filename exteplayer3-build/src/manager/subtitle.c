@@ -280,6 +280,7 @@ static int32_t Command(void  *_context, ManagerCmd_t command, void *argument)
                 track->Id       = Tracks[CurrentTrack].Id;
                 track->Name     = strdup(Tracks[CurrentTrack].Name);
                 track->Encoding = strdup(Tracks[CurrentTrack].Encoding);
+                track->is_forced = Tracks[CurrentTrack].is_forced;
             }
         }
         else

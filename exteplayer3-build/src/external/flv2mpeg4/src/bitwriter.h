@@ -160,7 +160,7 @@ static void __inline m4v_stuffing(BW* p)
 	int length;
 	
 	put_bits(p, 1, 0);
-	length = (- p->bitoffset) & 7;
+	length = (8 - (p->bitoffset & 7)) & 7;
 	if (length) put_bits(p, length, (1 << length) - 1);
 }
 

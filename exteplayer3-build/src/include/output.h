@@ -28,7 +28,16 @@ typedef enum {
     OUTPUT_GET_PROGRESSIVE,
     OUTPUT_SET_BUFFER_SIZE,
     OUTPUT_GET_BUFFER_SIZE,
+    OUTPUT_AUDIO_CHANNEL,
 } OutputCmd_t;
+
+/* Values match enigma2 iAudioChannelSelection (LEFT, STEREO, RIGHT). */
+typedef enum
+{
+    OUTPUT_AUDIO_CHANNEL_LEFT = 0,
+    OUTPUT_AUDIO_CHANNEL_STEREO = 1,
+    OUTPUT_AUDIO_CHANNEL_RIGHT = 2,
+} OutputAudioChannel_t;
 
 typedef struct
 {
@@ -47,6 +56,9 @@ typedef struct
     uint32_t         width;
     uint32_t         height;
     
+#define WRITER_INFO_TS_CONTAINER 0x1u
+#define WRITER_INFO_HLG_SEI      0x2u
+
     uint32_t         infoFlags;
     
     char            *type;
@@ -83,6 +95,10 @@ typedef struct Output_s
 
 extern Output_t LinuxDvbOutput;
 extern Output_t SubtitleOutput;
+
+/* only forced subtitle cues (so1/so0) */
+void subtitle_forced_only_set(int on);
+int subtitle_forced_only_get(void);
 
 typedef struct OutputHandler_s 
 {

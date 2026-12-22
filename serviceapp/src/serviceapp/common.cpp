@@ -309,6 +309,147 @@ int convertToUTF8(const std::string &input_string, std::string &output_string)
 }
 #endif
 
+bool isValidHexKey32(const std::string &value)
+{
+    if (value.size() != 32)
+        return false;
+    for (size_t i = 0; i < value.size(); ++i)
+    {
+        if (!std::isxdigit((unsigned char)value[i]))
+            return false;
+    }
+    return true;
+}
+
+bool isSensitiveParamName(const std::string &name)
+{
+    return name == "sapp_key"
+        || name == "sapp_video_key"
+        || name == "sapp_audio_key"
+        || name == "sapp_5"
+        || name == "sapp_6"
+        || name == "sapp_7"
+        || name == "cenc_decryption_key"
+        || name == "cenc_decryption_video_key"
+        || name == "cenc_decryption_audio_key"
+        || name == "decryption_key";
+}
+
+static bool hasParamDelimiterBefore(const std::string &s, size_t pos)
+{
+    if (pos == 0)
+        return true;
+    char prev = s[pos - 1];
+    if (prev == '#' || prev == '|' || prev == '&' || prev == '?' || prev == ';' || prev == ':' || std::isspace((unsigned char)prev))
+        return true;
+    if (pos >= 3 && s[pos - 3] == '%')
+    {
+        char h1 = (char)std::tolower((unsigned char)s[pos - 2]);
+        char h2 = (char)std::tolower((unsigned char)s[pos - 1]);
+        if ((h1 == '2' && (h2 == '3' || h2 == '6')) || (h1 == '7' && h2 == 'c'))
+            return true;
+    }
+    return false;
+}
+
+static size_t matchEqAt(const std::string &s, size_t pos)
+{
+    if (pos < s.size() && s[pos] == '=')
+        return 1;
+    if (pos + 2 < s.size() && s[pos] == '%' && s[pos + 1] == '3'
+        && (s[pos + 2] == 'd' || s[pos + 2] == 'D'))
+        return 3;
+    return 0;
+}
+
+static size_t findParamValueEnd(const std::string &s, size_t start)
+{
+    for (size_t i = start; i < s.size(); ++i)
+    {
+        char c = s[i];
+        if (c == '&' || c == '#' || c == '|' || std::isspace((unsigned char)c))
+            return i;
+        if (c == '%' && i + 2 < s.size())
+        {
+            char h1 = (char)std::tolower((unsigned char)s[i + 1]);
+            char h2 = (char)std::tolower((unsigned char)s[i + 2]);
+            if ((h1 == '2' && (h2 == '3' || h2 == '6')) || (h1 == '7' && h2 == 'c'))
+                return i;
+        }
+    }
+    return s.size();
+}
+
+std::string redactUrlForLog(const std::string &url)
+{
+    static const char *const kNames[] = {
+        "sapp_key", "sapp_video_key", "sapp_audio_key",
+        "sapp_5", "sapp_6", "sapp_7",
+        "cenc_decryption_key", "cenc_decryption_video_key", "cenc_decryption_audio_key",
+        "decryption_key"
+    };
+    std::string out = url;
+    for (size_t n = 0; n < sizeof(kNames) / sizeof(kNames[0]); ++n)
+    {
+        const std::string name(kNames[n]);
+        size_t pos = 0;
+        while ((pos = out.find(name, pos)) != std::string::npos)
+        {
+            size_t eqLen = matchEqAt(out, pos + name.size());
+            if (eqLen > 0 && hasParamDelimiterBefore(out, pos))
+            {
+                size_t valStart = pos + name.size() + eqLen;
+                size_t valEnd = findParamValueEnd(out, valStart);
+                out.replace(valStart, valEnd - valStart, "***");
+                pos = valStart + 3;
+            }
+            else
+            {
+                pos += name.size();
+            }
+        }
+    }
+    return out;
+}
+
+static void pickValidKey(const HeaderMap &headers, const char *primary, const char *fallback, std::string &dst)
+{
+    HeaderMap::const_iterator it = headers.find(primary);
+    if (it != headers.end())
+    {
+        if (isValidHexKey32(it->second))
+            dst = it->second;
+        return;
+    }
+    if (fallback)
+    {
+        it = headers.find(fallback);
+        if (it != headers.end() && isValidHexKey32(it->second))
+            dst = it->second;
+    }
+}
+
+CencKeys extractCencKeys(const HeaderMap &headers)
+{
+    CencKeys keys;
+    pickValidKey(headers, "sapp_key", "sapp_5", keys.key);
+    pickValidKey(headers, "sapp_video_key", "sapp_6", keys.video_key);
+    pickValidKey(headers, "sapp_audio_key", "sapp_7", keys.audio_key);
+    return keys;
+}
+
+HeaderMap filterHttpHeaders(const HeaderMap &headers)
+{
+    HeaderMap out;
+    for (HeaderMap::const_iterator it = headers.begin(); it != headers.end(); ++it)
+    {
+        if (it->first.compare(0, 5, "sapp_") == 0)
+            continue;
+        out[it->first] = it->second;
+    }
+    return out;
+}
+
 static int unquotePlus(char* out, const char* in);
 
 HeaderMap getHeaders(const std::string& url)
@@ -336,7 +477,7 @@ HeaderMap getHeaders(const std::string& url)
 
     if (pos != std::string::npos && (url.compare(0, 4, "http") == 0 || url.compare(0, 4, "rtsp") == 0))
     {
-        SALOG("getHeaders: separator at pos %zu in URL: %.100s", pos, url.c_str());
+        SALOG("getHeaders: separator at pos %zu in URL: %.100s", pos, redactUrlForLog(url).c_str());
         std::string headers_str = url.substr(pos + sep_len);
         char *headers_cstr = (char*) malloc ((url.length() + 1) * sizeof(char));
         if (!unquotePlus(headers_cstr, headers_str.c_str()))
@@ -373,7 +514,10 @@ HeaderMap getHeaders(const std::string& url)
             }
             if (!name.empty() && !value.empty())
             {
-                SALOG("getHeaders: header '%s' = '%s'", name.c_str(), value.c_str());
+                if (isSensitiveParamName(name))
+                    SALOG("getHeaders: header '%s' = '***'", name.c_str());
+                else
+                    SALOG("getHeaders: header '%s' = '%s'", name.c_str(), value.c_str());
                 headers[name] = value;
             }
         }
@@ -403,7 +547,7 @@ static int unquotePlus(char* out, const char* in)
         -1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1
     };
-    char c, v1, v2;
+    char c;
     char *beg = out;
     if(in != NULL) {
         while((c=*in++) != '\0') {
@@ -413,12 +557,16 @@ static int unquotePlus(char* out, const char* in)
                 continue;
             }
             if(c == '%') {
-                if(!(v1=*in++) || (v1=tbl[(unsigned char)v1])<0 ||
-                   !(v2=*in++) || (v2=tbl[(unsigned char)v2])<0) {
+                /* int statt char: auf ARM ist char unsigned, -1 aus tbl[]
+                 * wuerde zu 255 und ungueltige Escapes durchlassen. */
+                int high = in[0] ? tbl[(unsigned char)in[0]] : -1;
+                int low = (high >= 0 && in[1]) ? tbl[(unsigned char)in[1]] : -1;
+                if (high < 0 || low < 0) {
                     *beg = '\0';
                     return -1;
                 }
-                c = (v1<<4)|v2;
+                in += 2;
+                c = (char)((high << 4) | low);
             }
             *out++ = c;
         }

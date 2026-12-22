@@ -94,51 +94,58 @@ void GstPlayer::handleProcessStopped(int retval)
 	recvStopped(0);
 }
 
+static int gstJsonInt(cJSON *obj, const char *name, int fallback = 0)
+{
+	cJSON *item = obj ? cJSON_GetObjectItem(obj, name) : NULL;
+	return (item && item->type == cJSON_Number) ? item->valueint : fallback;
+}
+
+static double gstJsonDouble(cJSON *obj, const char *name, double fallback = 0.0)
+{
+	cJSON *item = obj ? cJSON_GetObjectItem(obj, name) : NULL;
+	return (item && item->type == cJSON_Number) ? item->valuedouble : fallback;
+}
+
+static std::string gstJsonStr(cJSON *obj, const char *name)
+{
+	cJSON *item = obj ? cJSON_GetObjectItem(obj, name) : NULL;
+	return (item && item->valuestring) ? std::string(item->valuestring) : std::string();
+}
+
 void GstPlayer::handleJsonOutput(cJSON *json)
 {
-	if (!json->child)
+	if (!json || !json->child || !json->child->string)
 	{
 		return;
 	}
 	const char *key = json->child->string;
 	cJSON* value = cJSON_GetObjectItem(json, key);
+	if (!value)
+	{
+		return;
+	}
 
 	if (!strcmp(key, "PLAYBACK_PLAY"))
 	{
-		if (!cJSON_GetObjectItem(value, "sts")->valueint)
+		if (!gstJsonInt(value, "sts", 1))
 		{
 			recvStarted(0);
 		}
 	}
 	else if (!strcmp(key, "PLAYBACK_INFO"))
 	{
-//		int isPlaying = cJSON_GetObjectItem(value, "isPlaying")->valueint;
-//		int isPaused = cJSON_GetObjectItem(value, "isPaused")->valueint;
-//		int isForwarding = cJSON_GetObjectItem(value, "isForwarding")->valueint;
-//		int isSeeking = cJSON_GetObjectItem(value, "isSeeking")->valueint;
-//		int isCreatingPhase = cJSON_GetObjectItem(value, "isCreatingPhase")->valueint;
-//		float backWard = cJSON_GetObjectItem(value, "BackWard")->valuedouble;
-//		int slowMotion = cJSON_GetObjectItem(value, "SlowMotion")->valueint;
-//		int speed = cJSON_GetObjectItem(value, "Speed")->valueint;
-//		int avSync = cJSON_GetObjectItem(value, "AVSync")->valueint;
-//		int isAudio = cJSON_GetObjectItem(value, "isAudio")->valueint;
-//		int isVideo = cJSON_GetObjectItem(value, "isVideo")->valueint;
-//		int isSubtitle = cJSON_GetObjectItem(value, "isSubtitle")->valueint;
 	}
 	else if (!strcmp(key, "v_c"))
 	{
 		videoStream v;
-		v.id = cJSON_GetObjectItem(value, "id")->valueint;
-		v.description = cJSON_GetObjectItem(value, "e")->valuestring;
-		v.language_code = cJSON_GetObjectItem(value, "n")->valuestring;
-		v.width = cJSON_GetObjectItem(value, "w")->valueint;
-		v.height = cJSON_GetObjectItem(value, "h")->valueint;
-		v.framerate = cJSON_GetObjectItem(value, "f")->valueint;
-		
-		// this would crash if somebody was using older version
-		// of gstplayer where progressive was not passed
+		v.id = gstJsonInt(value, "id");
+		v.description = gstJsonStr(value, "e");
+		v.language_code = gstJsonStr(value, "n");
+		v.width = gstJsonInt(value, "w");
+		v.height = gstJsonInt(value, "h");
+		v.framerate = gstJsonInt(value, "f");
 		cJSON *progressive = cJSON_GetObjectItem(value, "p");
-		if (progressive != NULL)
+		if (progressive != NULL && progressive->type == cJSON_Number)
 		{
 			v.progressive = progressive->valueint;
 		}
@@ -146,9 +153,9 @@ void GstPlayer::handleJsonOutput(cJSON *json)
 	}
 	else if (!strcmp(key, "a_s"))
 	{
-		if (!cJSON_GetObjectItem(value, "sts")->valueint)
+		if (!gstJsonInt(value, "sts", 1))
 		{
-			int s = cJSON_GetObjectItem(value, "id")->valueint;
+			int s = gstJsonInt(value, "id");
 			recvAudioTrackSelected(0, s);
 			return;
 		}
@@ -157,9 +164,9 @@ void GstPlayer::handleJsonOutput(cJSON *json)
 	else if (!strcmp(key, "a_c"))
 	{
 		audioStream a;
-		a.id = cJSON_GetObjectItem(value, "id")->valueint;
-		a.description = cJSON_GetObjectItem(value, "e")->valuestring;
-		a.language_code = cJSON_GetObjectItem(value, "n")->valuestring;
+		a.id = gstJsonInt(value, "id");
+		a.description = gstJsonStr(value, "e");
+		a.language_code = gstJsonStr(value, "n");
 		recvAudioTrackCurrent(0, a);
 	}
 	else if (!strcmp(key, "a_l"))
@@ -167,20 +174,22 @@ void GstPlayer::handleJsonOutput(cJSON *json)
 		std::vector<audioStream> streams;
 		for (int i=0; i<cJSON_GetArraySize(value); i++)
 		{
-			cJSON *subitem=cJSON_GetArrayItem(value,i);
+			cJSON *subitem = cJSON_GetArrayItem(value, i);
+			if (!subitem)
+				continue;
 			audioStream a;
-			a.id = cJSON_GetObjectItem(subitem, "id")->valueint; 
-			a.description = cJSON_GetObjectItem(subitem, "e")->valuestring;
-			a.language_code = cJSON_GetObjectItem(subitem, "n")->valuestring;
+			a.id = gstJsonInt(subitem, "id");
+			a.description = gstJsonStr(subitem, "e");
+			a.language_code = gstJsonStr(subitem, "n");
 			streams.push_back(a);
 		}
 		recvAudioTracksList(0, streams);
 	}
 	else if (!strcmp(key, "s_s"))
 	{
-		if (!cJSON_GetObjectItem(value, "sts")->valueint)
+		if (!gstJsonInt(value, "sts", 1))
 		{
-			int s = cJSON_GetObjectItem(value, "id")->valueint;
+			int s = gstJsonInt(value, "id", -1);
 			recvSubtitleTrackSelected(0, s);
 			return;
 		}
@@ -189,9 +198,9 @@ void GstPlayer::handleJsonOutput(cJSON *json)
 	else if (!strcmp(key, "s_c"))
 	{
 		subtitleStream s;
-		s.id = cJSON_GetObjectItem(value, "id")->valueint;
-		s.description = cJSON_GetObjectItem(value, "e")->valuestring;
-		s.language_code = cJSON_GetObjectItem(value, "n")->valuestring;
+		s.id = gstJsonInt(value, "id");
+		s.description = gstJsonStr(value, "e");
+		s.language_code = gstJsonStr(value, "n");
 		recvSubtitleTrackCurrent(0, s);
 	}
 	else if (!strcmp(key, "s_l"))
@@ -199,11 +208,13 @@ void GstPlayer::handleJsonOutput(cJSON *json)
 		std::vector<subtitleStream> streams;
 		for (int i=0; i<cJSON_GetArraySize(value); i++)
 		{
-			cJSON *subitem=cJSON_GetArrayItem(value,i);
+			cJSON *subitem = cJSON_GetArrayItem(value, i);
+			if (!subitem)
+				continue;
 			subtitleStream s;
-			s.id = cJSON_GetObjectItem(subitem, "id")->valueint; 
-			s.description = cJSON_GetObjectItem(subitem, "e")->valuestring;
-			s.language_code = cJSON_GetObjectItem(subitem, "n")->valuestring;
+			s.id = gstJsonInt(subitem, "id");
+			s.description = gstJsonStr(subitem, "e");
+			s.language_code = gstJsonStr(subitem, "n");
 			streams.push_back(s);
 		}
 		recvSubtitleTracksList(0, streams);
@@ -211,43 +222,43 @@ void GstPlayer::handleJsonOutput(cJSON *json)
 	else if (!strcmp(key, "PLAYBACK_SUBTITLE"))
 	{
 		subtitleMessage s;
-		s.start_ms = cJSON_GetObjectItem(value, "start")->valueint;
-		s.duration_ms = cJSON_GetObjectItem(value, "duration")->valueint;
+		s.start_ms = (uint32_t)gstJsonInt(value, "start");
+		s.duration_ms = (uint32_t)gstJsonInt(value, "duration");
 		s.end_ms = s.start_ms + s.duration_ms;
-		s.text = cJSON_GetObjectItem(value, "text")->valuestring;
+		s.text = gstJsonStr(value, "text");
 		recvSubtitleMessage(s);
 	}
 	else if (!strcmp(key, "PLAYBACK_LENGTH"))
 	{
-		if (!cJSON_GetObjectItem(value, "sts")->valueint)
+		if (!gstJsonInt(value, "sts", 1))
 		{
-			float l = cJSON_GetObjectItem(value, "length")->valuedouble;
-			recvLength(0, l * 1000);
+			double l = gstJsonDouble(value, "length");
+			recvLength(0, (int)(l * 1000.0));
 		}
 	}
 	else if (!strcmp(key, "J"))
 	{
-		int positionInMs = cJSON_GetObjectItem(value, "ms")->valueint;
-		recvPosition(0, positionInMs);
+		cJSON *ms = cJSON_GetObjectItem(value, "ms");
+		if (ms && ms->type == cJSON_Number)
+			recvPosition(0, ms->valueint);
 	}
 	else if (!strcmp(key, "GST_ERROR"))
 	{
 		errorMessage e;
-		e.message = cJSON_GetObjectItem(value, "msg")->valuestring;
-		//e.code = cJSON_GetObjectItem(value, "code")->valueint;
+		e.message = gstJsonStr(value, "msg");
 		recvErrorMessage(e);
 	}
 	else if (!strcmp(key, "GST_MISSING_PLUGIN"))
 	{
 		errorMessage e;
 		e.message = "GStreamer plugin ";
-		e.message += cJSON_GetObjectItem(value, "msg")->valuestring;
+		e.message += gstJsonStr(value, "msg");
 		e.message += " is not available!";
 		recvErrorMessage(e);
 	}
 	else if (!strcmp(key, "PLAYBACK_STOP"))
 	{
-		if (!cJSON_GetObjectItem(value, "sts")->valueint)
+		if (!gstJsonInt(value, "sts", 1))
 		{
 			//recvStopped(0);
 			return;
@@ -256,7 +267,7 @@ void GstPlayer::handleJsonOutput(cJSON *json)
 	}
 	else if (!strcmp(key, "PLAYBACK_CONTINUE"))
 	{
-		if (!cJSON_GetObjectItem(value, "sts")->valueint)
+		if (!gstJsonInt(value, "sts", 1))
 		{
 			recvResumed(0);
 			return;
@@ -265,7 +276,7 @@ void GstPlayer::handleJsonOutput(cJSON *json)
 	}
 	else if (!strcmp(key, "PLAYBACK_PAUSE"))
 	{
-		if (!cJSON_GetObjectItem(value, "sts")->valueint)
+		if (!gstJsonInt(value, "sts", 1))
 		{
 			recvPaused(0);
 			return;
@@ -274,13 +285,13 @@ void GstPlayer::handleJsonOutput(cJSON *json)
 	}
 	else if (!strcmp(key, "PLAYBACK_FASTFORWARD"))
 	{
-		if (!cJSON_GetObjectItem(value, "sts")->valueint)
+		if (!gstJsonInt(value, "sts", 1))
 		{
 		}
 	}
 	else if (!strcmp(key, "PLAYBACK_SEEK_ABS"))
 	{
-		if (!cJSON_GetObjectItem(value, "sts")->valueint)
+		if (!gstJsonInt(value, "sts", 1))
 		{
 			//FIXME
 			recvSeekTo(0, 0);
@@ -290,7 +301,7 @@ void GstPlayer::handleJsonOutput(cJSON *json)
 	}
 	else if (!strcmp(key, "PLAYBACK_SEEK"))
 	{
-		if (!cJSON_GetObjectItem(value, "sts")->valueint)
+		if (!gstJsonInt(value, "sts", 1))
 		{
 			recvSeekRelative(0, 0);
 			return;

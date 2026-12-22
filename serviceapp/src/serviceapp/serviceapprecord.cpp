@@ -1,7 +1,9 @@
+#include <Python.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <dlfcn.h>
 #include <algorithm>
@@ -33,7 +35,6 @@ namespace sigc {
 #include <lib/dvb/epgcache.h>
 #endif
 
-#include <map>
 
 #include "serviceapprecord.h"
 #include "common.h"
@@ -56,43 +57,25 @@ extern bool g_debugLoggingEnabled;
 
 DEFINE_REF(eServiceAppRecord);
 
-// Nur rohe (nicht referenzzaehlende) Zeiger: die Registry soll die Objekte
-// nicht kuenstlich am Leben halten, sie meldet sich im Destruktor selbst ab.
-static std::map<eServiceReference, eServiceAppRecord*> s_activeRecordings;
-
-eServiceAppRecord *eServiceAppRecord::getOrCreate(const eServiceReference &ref)
-{
-	std::map<eServiceReference, eServiceAppRecord*>::iterator it = s_activeRecordings.find(ref);
-	if (it != s_activeRecordings.end())
-	{
-		SALOG("eServiceAppRecord::getOrCreate: bestehendes Objekt this=%p wiederverwendet", (void*)it->second);
-		return it->second;
-	}
-	eServiceAppRecord *n = new eServiceAppRecord(ref);
-	s_activeRecordings[ref] = n;
-	return n;
-}
-
 eServiceAppRecord::eServiceAppRecord(const eServiceReference &ref):
 	m_ref(ref), m_begTime(-1), m_endTime(-1), m_time_create(0),
 	m_eit_event_id(-1), m_error(iRecordableService_ENUMS::NoError),
-	m_has_event_slot(false), m_userRequestedStop(false)
+	m_has_event_slot(false), m_userRequestedStop(false),
+	m_retryTimer(NULL), m_retryCount(0), m_retryPending(false)
 {
-	SALOG("eServiceAppRecord ctor: ref=%s", ref.path.c_str());
+	SALOG("eServiceAppRecord ctor: this=%p ref=%s", (void*)this, redactUrlForLog(ref.path).c_str());
 }
 
 eServiceAppRecord::~eServiceAppRecord()
 {
-	SALOG("eServiceAppRecord dtor");
+	SALOG("eServiceAppRecord dtor: this=%p", (void*)this);
 	if (m_console && m_console->running())
 		m_console->kill();
-	for (std::map<eServiceReference, eServiceAppRecord*>::iterator it = s_activeRecordings.begin(); it != s_activeRecordings.end(); ++it)
+	if (m_retryTimer)
 	{
-		if (it->second == this)
-		{
-			s_activeRecordings.erase(it);
-			break;
-		}
+		m_retryTimer->stop();
+		m_retryTimer->Release();
+		m_retryTimer = NULL;
 	}
 }
 
@@ -130,7 +113,7 @@ RESULT eServiceAppRecord::prepare(const char *filename, time_t begTime, time_t e
 	m_begTime = begTime;
 	m_endTime = endTime;
 	m_eit_event_id = eit_event_id;
-	m_name = name ? name : m_ref.getName();
+	m_name = (name && name[0]) ? name : m_ref.getName();
 	m_descr = descr ? descr : "";
 	m_tags = tags ? tags : "";
 	m_time_create = ::time(0);
@@ -233,6 +216,12 @@ typedef AVFormatContext *(*avformat_alloc_context_t)(void);
 typedef int (*avformat_open_input_t)(AVFormatContext **, const char *, AVInputFormat *, AVDictionary **);
 typedef void (*avformat_close_input_t)(AVFormatContext **);
 typedef AVDictionaryEntry *(*av_dict_get_t)(const AVDictionary *, const char *, const AVDictionaryEntry *, int);
+typedef int (*av_dict_set_t)(AVDictionary **, const char *, const char *, int);
+typedef void (*av_dict_free_t)(AVDictionary **);
+typedef void (*av_log_callback_t)(void *, int, const char *, va_list);
+typedef void (*av_log_set_callback_t)(av_log_callback_t);
+
+static void dashProbeSilentLog(void *, int, const char *, va_list) {}
 
 struct DashProbeSymbols
 {
@@ -240,6 +229,9 @@ struct DashProbeSymbols
 	avformat_open_input_t open_input;
 	avformat_close_input_t close_input;
 	av_dict_get_t dict_get;
+	av_dict_set_t dict_set;
+	av_dict_free_t dict_free;
+	av_log_set_callback_t log_set_callback;
 };
 
 enum class DashLibAvailability { Unknown, Available, Unavailable };
@@ -294,6 +286,11 @@ bool ensureDashLibsLoaded()
 	ok = loadDashSymbol(avformatHandle, "avformat_open_input", g_dashSymbols.open_input) && ok;
 	ok = loadDashSymbol(avformatHandle, "avformat_close_input", g_dashSymbols.close_input) && ok;
 	ok = loadDashSymbol(avutilHandle, "av_dict_get", g_dashSymbols.dict_get) && ok;
+	ok = loadDashSymbol(avutilHandle, "av_dict_set", g_dashSymbols.dict_set) && ok;
+	ok = loadDashSymbol(avutilHandle, "av_dict_free", g_dashSymbols.dict_free) && ok;
+	g_dashSymbols.log_set_callback = reinterpret_cast<av_log_set_callback_t>(dlsym(avutilHandle, "av_log_set_callback"));
+	if (g_dashSymbols.log_set_callback)
+		g_dashSymbols.log_set_callback(dashProbeSilentLog);
 
 	if (!ok)
 	{
@@ -333,8 +330,52 @@ struct DashProbeDeadline
 // verifiziert) - die Werte sind direkt nach avformat_open_input() bereits
 // vollstaendig gesetzt, ein zweiter Aufruf waere reine Verschwendung von
 // Zeit/Bandbreite.
-int32_t probeDashBestVideoStream(const std::string &url, int32_t hls_quality_mode)
+enum class CencFormat { None, Dash, Mov };
+
+bool isMovFormatName(const char *name)
 {
+	if (!name)
+		return false;
+	const char *p = name;
+	while (*p)
+	{
+		const char *comma = strchr(p, ',');
+		size_t len = comma ? (size_t)(comma - p) : strlen(p);
+		if ((len == 3 && !strncmp(p, "mov", 3)) || (len == 3 && !strncmp(p, "mp4", 3)))
+			return true;
+		if (!comma)
+			break;
+		p = comma + 1;
+	}
+	return false;
+}
+
+CencFormat guessCencFormatFromUrl(const std::string &cleanUrl)
+{
+	std::string path = cleanUrl;
+	size_t cut = path.find_first_of("?#");
+	if (cut != std::string::npos)
+		path.erase(cut);
+	size_t slash = path.rfind('/');
+	size_t dot = path.rfind('.');
+	if (dot == std::string::npos || (slash != std::string::npos && dot < slash))
+		return CencFormat::None;
+	std::string ext = path.substr(dot);
+	std::transform(ext.begin(), ext.end(), ext.begin(),
+		[](unsigned char c) { return (char)std::tolower(c); });
+	if (ext == ".mpd")
+		return CencFormat::Dash;
+	if (ext == ".mp4" || ext == ".m4v" || ext == ".mov")
+		return CencFormat::Mov;
+	return CencFormat::None;
+}
+
+int32_t probeDashBestVideoStream(const std::string &url, int32_t hls_quality_mode,
+                                   const CencKeys &cencKeys, const HeaderMap &headers,
+                                   CencFormat &outFormat, bool &outProbeOk)
+{
+	outFormat = CencFormat::None;
+	outProbeOk = false;
 	if (!ensureDashLibsLoaded())
 		return -1;
 
@@ -356,12 +397,38 @@ int32_t probeDashBestVideoStream(const std::string &url, int32_t hls_quality_mod
 	ctx->interrupt_callback.callback = &DashProbeDeadline::check;
 	ctx->interrupt_callback.opaque = &deadline;
 
+	AVDictionary *opts = NULL;
+	if (!cencKeys.key.empty())
+	{
+		g_dashSymbols.dict_set(&opts, "cenc_decryption_key", cencKeys.key.c_str(), 0);
+		g_dashSymbols.dict_set(&opts, "decryption_key", cencKeys.key.c_str(), 0);
+	}
+	if (!cencKeys.video_key.empty())
+		g_dashSymbols.dict_set(&opts, "cenc_decryption_video_key", cencKeys.video_key.c_str(), 0);
+	if (!cencKeys.audio_key.empty())
+		g_dashSymbols.dict_set(&opts, "cenc_decryption_audio_key", cencKeys.audio_key.c_str(), 0);
+	HeaderMap::const_iterator uaIt = headers.find("User-Agent");
+	if (uaIt != headers.end())
+		g_dashSymbols.dict_set(&opts, "user_agent", uaIt->second.c_str(), 0);
+	std::string hdrs;
+	for (HeaderMap::const_iterator it = headers.begin(); it != headers.end(); ++it)
+	{
+		if (it->first == "User-Agent")
+			continue;
+		hdrs += it->first + ": " + it->second + "\r\n";
+	}
+	if (!hdrs.empty())
+		g_dashSymbols.dict_set(&opts, "headers", hdrs.c_str(), 0);
+
 	int32_t best_idx = -1;
 
-	if (g_dashSymbols.open_input(&ctx, url.c_str(), NULL, NULL) == 0)
+	if (g_dashSymbols.open_input(&ctx, url.c_str(), NULL, &opts) == 0)
 	{
-		if (ctx->iformat && !strcmp(ctx->iformat->name, "dash"))
+		outProbeOk = true;
+		const char *fmtName = (ctx->iformat && ctx->iformat->name) ? ctx->iformat->name : "";
+		if (!strcmp(fmtName, "dash"))
 		{
+			outFormat = CencFormat::Dash;
 			int64_t best_bandwidth = -1;
 			int64_t best_res = -1;
 			unsigned int n;
@@ -402,9 +469,17 @@ int32_t probeDashBestVideoStream(const std::string &url, int32_t hls_quality_mod
 			SALOG("probeDashBestVideoStream: %s -> Stream %d (hls_quality_mode=%d, bandwidth=%lld, res=%lld)",
 			      url.c_str(), best_idx, hls_quality_mode, (long long)best_bandwidth, (long long)best_res);
 		}
+		else if (isMovFormatName(fmtName))
+		{
+			outFormat = CencFormat::Mov;
+		}
+		if (!cencKeys.empty())
+			SALOG("probeDashBestVideoStream: format='%s' cencFormat=%d", fmtName, (int)outFormat);
 
 		g_dashSymbols.close_input(&ctx);
 	}
+	if (opts)
+		g_dashSymbols.dict_free(&opts);
 	// Bei Fehlschlag von avformat_open_input() gibt FFmpeg den Kontext selbst
 	// frei und setzt ctx=NULL - kein eigener close_input()-Aufruf noetig/erlaubt.
 
@@ -413,12 +488,9 @@ int32_t probeDashBestVideoStream(const std::string &url, int32_t hls_quality_mod
 
 } // namespace
 
-RESULT eServiceAppRecord::start(bool simulate)
+int eServiceAppRecord::launchFfmpeg()
 {
-	if (simulate)
-		return 0;
-
-	SALOG("eServiceAppRecord::start: ENTER url=%s -> %s", m_ref.path.c_str(), m_filename.c_str());
+	SALOG("eServiceAppRecord::launchFfmpeg: url=%s -> %s", redactUrlForLog(m_ref.path).c_str(), m_filename.c_str());
 
 	// Wie bei eServiceApp::start() (siehe serviceapp.cpp): die Bouquet-URL kann
 	// einen "|key=value"-Header-Anhang tragen (Referer/User-Agent, siehe
@@ -451,6 +523,19 @@ RESULT eServiceAppRecord::start(bool simulate)
 		args.push_back("1");
 		args.push_back("-reconnect_delay_max");
 		args.push_back("5");
+		// Wirkt nur beim Oeffnen der uebergebenen URL: FFmpegs HLS-Demuxer
+		// reicht die reconnect-Optionen nicht an Unterplaylists und Segmente
+		// weiter (ffio_copy_url_options()), rw_timeout dagegen schon.
+		args.push_back("-reconnect_on_network_error");
+		args.push_back("1");
+		// Ohne Zeitlimit haengt ffmpeg bei einer stockenden Verbindung
+		// unbegrenzt. Lokale Proxys (z.B. Zattoo) sind ausgenommen: sie
+		// antworten teils erst, wenn sie ihre eigene Quelle geoeffnet haben.
+		if (!urlStartsWithScheme(cleanUrl, "http://127.0.0.1") && !urlStartsWithScheme(cleanUrl, "http://localhost"))
+		{
+			args.push_back("-rw_timeout");
+			args.push_back("15000000");
+		}
 	}
 	else if (urlStartsWithScheme(cleanUrl, "rtsp://"))
 	{
@@ -463,7 +548,9 @@ RESULT eServiceAppRecord::start(bool simulate)
 	// Gleiche Header-/User-Agent-Extraktion wie eServiceApp::start() fuer
 	// exteplayer3 (siehe serviceapp.cpp), nur auf ffmpegs eigene
 	// -user_agent/-headers-Syntax statt exteplayer3s -u/-h uebersetzt.
-	HeaderMap headers = getHeaders(m_ref.path);
+	HeaderMap rawHeaders = getHeaders(m_ref.path);
+	CencKeys cencKeys = extractCencKeys(rawHeaders);
+	HeaderMap headers = filterHttpHeaders(rawHeaders);
 	HeaderMap::const_iterator uaIt(headers.find("User-Agent"));
 	if (uaIt != headers.end())
 	{
@@ -483,32 +570,60 @@ RESULT eServiceAppRecord::start(bool simulate)
 		args.push_back(headersStr);
 	}
 
+	// DASH liefert mehrere Bitraten-Varianten als getrennte Video-Streams im
+	// selben Input - ohne explizite Auswahl nimmt ffmpegs "-c copy" sonst
+	// irgendeine Variante (im schlimmsten Fall UHD-H.264). Wenn ein CENC-
+	// Schluessel mitgegeben wurde, klaert die Probe gleichzeitig das echte
+	// Demuxer-Format: nur DASH kennt -cenc_decryption_*, nur mov/mp4 kennt
+	// -decryption_key. Bei HLS, TS und anderen Formaten darf keine dieser
+	// Optionen an ffmpegs CLI uebergeben werden (Exitcode 8).
+	CencFormat cencFormat = CencFormat::None;
+	bool probeOk = false;
+	int32_t dashBestVideoIdx = -1;
+	if (isPotentialDashUrl(cleanUrl) || !cencKeys.empty())
+		dashBestVideoIdx = probeDashBestVideoStream(cleanUrl, getServiceExt3HlsQualityMode(), cencKeys, headers, cencFormat, probeOk);
+	if (!probeOk && !cencKeys.empty())
+		cencFormat = guessCencFormatFromUrl(cleanUrl);
+
+	if (!cencKeys.empty())
+	{
+		if (cencFormat == CencFormat::Dash)
+		{
+			if (!cencKeys.key.empty())
+			{
+				args.push_back("-cenc_decryption_key");
+				args.push_back(cencKeys.key);
+			}
+			if (!cencKeys.video_key.empty())
+			{
+				args.push_back("-cenc_decryption_video_key");
+				args.push_back(cencKeys.video_key);
+			}
+			if (!cencKeys.audio_key.empty())
+			{
+				args.push_back("-cenc_decryption_audio_key");
+				args.push_back(cencKeys.audio_key);
+			}
+		}
+		else if (cencFormat == CencFormat::Mov && !cencKeys.key.empty())
+		{
+			args.push_back("-decryption_key");
+			args.push_back(cencKeys.key);
+		}
+	}
+
 	args.push_back("-i");
 	args.push_back(cleanUrl);
 
-	// DASH liefert mehrere Bitraten-Varianten als getrennte Video-Streams im
-	// selben Input (anders als HLS, das exteplayer3 bereits beim Live-
-	// Wiedergabepfad ueber AVProgram-Gruppen behandelt, siehe
-	// container_ffmpeg.c) - ohne explizite Auswahl nimmt ffmpegs "-c copy"
-	// Standardverhalten sonst einfach irgendeine Variante, im schlimmsten
-	// Fall eine UHD-H.264-Variante, die diese Box hardwareseitig gar nicht
-	// dekodieren kann (Bild bleibt schwarz, Ton laeuft weiter). Der schnelle
-	// isPotentialDashUrl()-Vorfilter stellt sicher, dass fuer alle anderen
-	// URLs (Zattoo, HLS, lokale Dateien) ueberhaupt kein Oeffnungs-
-	// versuch/Netzwerk-Request stattfindet.
-	if (isPotentialDashUrl(cleanUrl))
+	if (dashBestVideoIdx >= 0)
 	{
-		int32_t dashBestVideoIdx = probeDashBestVideoStream(cleanUrl, getServiceExt3HlsQualityMode());
-		if (dashBestVideoIdx >= 0)
-		{
-			SALOG("eServiceAppRecord::start: DASH erkannt, waehle Video-Stream %d", dashBestVideoIdx);
-			args.push_back("-map");
-			args.push_back("0:" + std::to_string(dashBestVideoIdx));
-			args.push_back("-map");
-			args.push_back("0:a?");
-			args.push_back("-map");
-			args.push_back("0:s?");
-		}
+		SALOG("eServiceAppRecord::launchFfmpeg: DASH erkannt, waehle Video-Stream %d", dashBestVideoIdx);
+		args.push_back("-map");
+		args.push_back("0:" + std::to_string(dashBestVideoIdx));
+		args.push_back("-map");
+		args.push_back("0:a?");
+		args.push_back("-map");
+		args.push_back("0:s?");
 	}
 
 	args.push_back("-c");
@@ -531,15 +646,106 @@ RESULT eServiceAppRecord::start(bool simulate)
 	free(cargs);
 
 	if (ret != 0)
+		SALOG("eServiceAppRecord::launchFfmpeg: execute fehlgeschlagen, ret=%d", ret);
+	else
+		SALOG("eServiceAppRecord::launchFfmpeg: ffmpeg gestartet, pid=%d", m_console->getPID());
+	return ret;
+}
+
+// Nur true, wenn die Datei nachweislich existiert und leer ist. Ein
+// fehlgeschlagenes stat() (z.B. Netzlaufwerk gerade weg) darf nicht als leer
+// gelten: ffmpeg laeuft mit -y und wuerde bereits aufgezeichnetes Material
+// ueberschreiben, sobald das Laufwerk wieder da ist.
+bool eServiceAppRecord::recordFileIsEmpty()
+{
+	struct stat64 st;
+	return stat64(m_filename.c_str(), &st) == 0 && st.st_size == 0;
+}
+
+// true, wenn das Aufnahmeziel selbst das Problem ist: Datei nicht erreichbar
+// (z.B. Netzlaufwerk weg) oder Datentraeger praktisch voll.
+bool eServiceAppRecord::recordTargetFailed()
+{
+	struct stat64 st;
+	struct statvfs64 fs;
+	if (stat64(m_filename.c_str(), &st) != 0 || statvfs64(m_filename.c_str(), &fs) != 0)
+		return true;
+	return (unsigned long long)fs.f_bavail * fs.f_frsize < 64ULL * 1024 * 1024;
+}
+
+// Eigene Meldung ueber das Python-Plugin. VTi kennt fuer gescheiterte Aufnahmen
+// nur "Festplatte voll?", was bei einem Verbindungsfehler in die Irre fuehrt.
+bool eServiceAppRecord::showFailedPopup(bool empty)
+{
+	PyGILState_STATE gstate = PyGILState_Ensure();
+	bool ok = false;
+	PyObject *module = PyImport_ImportModule("Plugins.SystemPlugins.ServiceApp.plugin");
+	if (module)
 	{
-		SALOG("eServiceAppRecord::start: execute fehlgeschlagen, ret=%d", ret);
+		PyObject *result = PyObject_CallMethod(module, (char *)"record_failed_popup", (char *)"sis",
+			m_name.c_str(), empty ? 1 : 0, m_filename.c_str());
+		ok = result != NULL;
+		Py_XDECREF(result);
+		Py_DECREF(module);
+	}
+	if (!ok)
+		PyErr_Print();
+	PyGILState_Release(gstate);
+	SALOG("eServiceAppRecord::showFailedPopup: empty=%d ok=%d", empty, ok);
+	return ok;
+}
+
+bool eServiceAppRecord::scheduleRetry()
+{
+	static const int delays[] = { 5, 10, 20, 30, 30, 30, 30, 30, 30, 30 };
+	static const int maxRetries = sizeof(delays) / sizeof(delays[0]);
+
+	if (m_userRequestedStop || m_retryCount >= maxRetries || !recordFileIsEmpty())
+		return false;
+	int delay = delays[m_retryCount];
+	if (m_endTime > 0 && ::time(0) + delay >= m_endTime)
+		return false;
+
+	if (!m_retryTimer)
+	{
+		m_retryTimer = eTimer::create(eApp);
+		initTimerMutex(m_retryTimer);
+		m_retryTimer->AddRef();
+		m_retryTimer->timeout.connect(
+			SigC::bind(SigC::slot(&eServiceAppRecord::s_retryLaunch), this));
+	}
+	m_retryCount++;
+	m_retryPending = true;
+	m_retryTimer->start(delay * 1000, true);
+	SALOG("eServiceAppRecord::scheduleRetry: nichts aufgezeichnet, Versuch %d/%d in %d s", m_retryCount, maxRetries, delay);
+	return true;
+}
+
+void eServiceAppRecord::retryLaunch()
+{
+	if (!m_retryPending)
+		return;
+	m_retryPending = false;
+	// Zwischen Planung und Ausloesung kann sich die Datei geaendert haben.
+	// appClosed() plant bei Bedarf den naechsten Versuch oder schliesst ab,
+	// danach darf hier auf keine Member mehr zugegriffen werden.
+	if (!recordFileIsEmpty() || launchFfmpeg() != 0)
+		appClosed(-1);
+}
+
+RESULT eServiceAppRecord::start(bool simulate)
+{
+	if (simulate)
+		return 0;
+
+	if (launchFfmpeg() != 0)
+	{
 		m_error = iRecordableService_ENUMS::errOpenRecordFile;
 		if (m_has_event_slot)
 			m_event_slot(this, iRecordableService_ENUMS::evRecordFailed);
 		return -1;
 	}
 
-	SALOG("eServiceAppRecord::start: ffmpeg gestartet, pid=%d", m_console->getPID());
 	if (m_has_event_slot)
 	{
 		m_event_slot(this, iRecordableService_ENUMS::evStart);
@@ -579,6 +785,16 @@ RESULT eServiceAppRecord::stop()
 	// vollstaendig und abspielbar ist. Ohne dieses Flag meldete jede
 	// vom Nutzer gestoppte Aufnahme faelschlich evRecordWriteError.
 	m_userRequestedStop = true;
+	if (m_retryPending)
+	{
+		// Zwischen zwei Versuchen laeuft kein ffmpeg, appClosed() kaeme also
+		// nie von selbst. Hier abschliessen, inklusive Release() aus start().
+		SALOG("eServiceAppRecord::stop: wartender neuer Versuch abgebrochen");
+		m_retryPending = false;
+		m_retryTimer->stop();
+		appClosed(255);
+		return 0;
+	}
 	if (m_console && m_console->running())
 	{
 		m_console->sendCtrlC();
@@ -700,6 +916,11 @@ void eServiceAppRecord::appClosed(int retval)
 {
 	SALOG("eServiceAppRecord::appClosed: retval=%d", retval);
 
+	// Unabhaengig vom Exitcode: eConsoleContainer meldet auch ein per Signal
+	// beendetes ffmpeg mit 0. Events und .meta folgen erst beim endgueltigen Ende.
+	if (scheduleRetry())
+		return;
+
 	long long filesize = 0;
 	struct stat64 st;
 	if (stat64(m_filename.c_str(), &st) == 0)
@@ -738,16 +959,25 @@ void eServiceAppRecord::appClosed(int retval)
 	}
 #endif
 
-	if (retval != 0 && !m_userRequestedStop)
+	bool empty = recordFileIsEmpty();
+	// Auch eine regulaer am Timerende gestoppte Aufnahme ist gescheitert, wenn
+	// sie leer ist. Bricht der Nutzer vorher selbst ab, gibt es keine Meldung.
+	bool failed = m_userRequestedStop
+		? (empty && m_endTime > 0 && ::time(0) >= m_endTime)
+		: (retval != 0 || empty);
+
+	if (failed)
 	{
-		// iRecordableService_ENUMS kennt keinen generischen "Schreibfehler"-
-		// Fehlercode - errDiskFull ist die naheliegendste verfuegbare
-		// Naeherung fuer einen ffmpeg-Abbruch nach bereits erfolgtem Start
-		// (haeufigste reale Ursache: voller Datentraeger).
-		SALOG("eServiceAppRecord::appClosed: ffmpeg nicht sauber beendet (retval=%d)", retval);
-		m_error = iRecordableService_ENUMS::errDiskFull;
+		SALOG("eServiceAppRecord::appClosed: Aufnahme gescheitert (retval=%d, filesize=%lld)", retval, filesize);
+		bool targetFailed = recordTargetFailed();
+		// iRecordableService_ENUMS kennt keinen Code fuer Verbindungsfehler,
+		// errTuneFailed (Quelle nicht empfangbar) kommt dem am naechsten.
+		m_error = targetFailed ? iRecordableService_ENUMS::errDiskFull : iRecordableService_ENUMS::errTuneFailed;
+		// evRecordWriteError loest VTis Meldung "Festplatte voll?" aus. Sie
+		// bleibt der Rueckfall, falls die eigene Meldung nicht moeglich ist.
+		bool writeError = targetFailed || !showFailedPopup(empty);
 		if (m_has_event_slot)
-			m_event_slot(this, iRecordableService_ENUMS::evRecordWriteError);
+			m_event_slot(this, writeError ? iRecordableService_ENUMS::evRecordWriteError : iRecordableService_ENUMS::evRecordStopped);
 	}
 	else if (m_has_event_slot)
 	{

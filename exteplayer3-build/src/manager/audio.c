@@ -313,7 +313,11 @@ static int Command(void  *_context, ManagerCmd_t command, void * argument)
     {
         if ((TrackCount > 0) && (CurrentTrack >=0))
         {
-            *((char**)argument) = (char *)strdup(Tracks[CurrentTrack].Encoding);
+            /* Transkodierte Spuren werden mit dem Zielcodec an den DVB-Writer gemeldet */
+            *((char**)argument) = (char *)strdup(Tracks[CurrentTrack].transcode == 1 ? "A_AC3" :
+                                                 Tracks[CurrentTrack].transcode == 2 ? "A_AAC" :
+                                                 Tracks[CurrentTrack].transcode == 4 ? "A_EAC3" :
+                                                 Tracks[CurrentTrack].Encoding);
         }
         else
         {
