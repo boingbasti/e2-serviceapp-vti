@@ -61,7 +61,15 @@ Vollständige Liste aller Fixes mit technischem Hintergrund: [CHANGELOG.md](CHAN
 - Linux-Build-Host (getestet unter Debian)
 - Für ARM: Cross-Compiler `gcc-arm-linux-gnueabihf`/`g++-arm-linux-gnueabihf`, `patchelf`
 - Für MIPS: Cross-Compiler `gcc-mipsel-linux-gnu`/`g++-mipsel-linux-gnu`
-- Ein Sysroot der Zielbox (Header/Libraries von Enigma2 und Python 2.7), von einer laufenden Box bezogen — ist nicht Teil dieses Repositories
+- Ein Sysroot der Zielbox (Header/Libraries von Enigma2 und Python 2.7), von einer laufenden Box bezogen. Ist nicht Teil dieses Repositories. Einige Enigma2-Header müssen dabei an das tatsächliche Speicherlayout der VTi-Binary angepasst werden. Sonst baut serviceapp zwar fehlerfrei, hängt oder stürzt aber auf der Box ab:
+  - `lib/base/object.h`: `DECLARE_REF` enthält bei VTi nach dem Referenzzähler zusätzlich einen `pthread_mutex_t`. Ohne diesen Platzhalter liegen alle folgenden Felder verschoben.
+  - `lib/base/smartptr.h`: `ePtr<T>` ist bei VTi 16 Byte groß, nach dem Zeiger folgt ein 12-Byte-Puffer `ptr_str`, den jeder Konstruktor und jede Zuweisung per `updatePtrString()` aktuell halten muss.
+  - `lib/base/ebase.h`: `eTimer::nextActivation` ist auf VTi 15 ein eigener 4+4-Byte-Zeitwert (32-Bit `time_t`), auf VTi 16 das normale 64-Bit-`struct timespec`.
+  - `lib/service/iservice.h`: Die Vtables müssen der VTi-Binary entsprechen. `iStaticServiceInformation` ohne die OpenPLi-Erweiterungen `getTransponderData`, `getFileSize` und `isCrypted`, `iServiceInformation` ohne `getTransponderData`, `getAITApplications`, `getCaIds` und `getFileSize`, `iPlayableService` ohne `tap()`, aber mit `setQpipMode()`, `iRecordableService` mit sechs zusätzlichen VTi-Methoden (u. a. `prepareDummyService`, `setMarker`, `setTransformedTimeshift`).
+  - `lib/gdi/epng.h`: `loadPNG()` mit drei Parametern (ohne den vierten `cached`-Parameter).
+  - `lib/dvb/subtitle.h`: Ein schlanker Header nur mit `eDVBSubtitleRegion` und `eDVBSubtitlePage` im VTi-Layout. Größe und Feldoffsets prüft `serviceapp.cpp` beim Kompilieren.
+
+  Hintergrund zu den einzelnen Abweichungen steht im CHANGELOG im Abschnitt „Enigma2-ABI-Kompatibilität“.
 - Ein `sigc++-1.2`-Build für die Ziel-Architektur (siehe [Dockerfile](Dockerfile) für ein Beispiel-Setup)
 
 ## Build-Anleitung
